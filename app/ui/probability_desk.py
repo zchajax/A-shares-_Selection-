@@ -16,6 +16,7 @@ import dearpygui.dearpygui as dpg
 from app.data import database as db
 from app.strategy import cockpit as ck
 from app.strategy import winmodel as wm
+from app.ui import ui_icons
 
 _PICK = None
 _ADD_WATCH = None
@@ -115,6 +116,51 @@ def get_stock_quant_info(code: str) -> dict | None:
     return None
 
 
+def get_trade_plan_context(source: str = "auto") -> dict:
+    """
+    供『一键按系统建议买卖』读取当前作战台的候选股票池、持有周期与市场红绿灯仓位上限。
+    source: 'auto' | 'picks' | 'ai'
+    """
+    h_data = get_current_horizon_data()
+    t_reg = (h_data.get("today_regime") or {}) if h_data else {}
+    pos_cap_pct = float(t_reg.get("pos_cap", 0.4) or 0.0) * 100.0
+    reg_cn = str(t_reg.get("regime_cn") or "")
+    use_ai = (source == "ai") or (source == "auto" and _VIEW_MODE == "ai" and bool(_AI_ROWS))
+    cands = list(_AI_ROWS) if (use_ai and _AI_ROWS) else list(_PICK_ROWS)
+    pool_label = "当前AI选股结果池" if (use_ai and _AI_ROWS) else f"今日高胜率共振池({_CUR_HORIZON}日)"
+    return {
+        "candidates": cands,
+        "pool_label": pool_label,
+        "horizon": int(_CUR_HORIZON),
+        "pos_cap_pct": pos_cap_pct,
+        "regime_cn": reg_cn,
+        "has_ai_rows": bool(_AI_ROWS),
+    }
+
+
+def update_single_row_live(code: str, live_price: float, max_buy: float = 0.0, stop_loss: float = 0.0, take_profit: float = 0.0):
+    """当单只股票拉取实时盘口并增量更新日线后，同步刷新作战台内存与当前表格中的价格与止损止盈。"""
+    code = str(code).zfill(6)
+    if live_price <= 0:
+        return
+    changed = False
+    for pool in (_ALL_ROWS, _PICK_ROWS, _AI_ROWS):
+        for r in pool:
+            if r.get("code") == code:
+                if abs(float(r.get("close") or 0.0) - live_price) > 1e-4:
+                    changed = True
+                r["close"] = round(float(live_price), 2)
+                if max_buy > 0:
+                    r["max_buy"] = round(float(max_buy), 2)
+                if stop_loss > 0:
+                    r["stop_loss"] = round(float(stop_loss), 2)
+                if take_profit > 0:
+                    r["take_profit"] = round(float(take_profit), 2)
+    if changed and dpg.does_item_exist("prob_table"):
+        word = dpg.get_value("prob_search") if dpg.does_item_exist("prob_search") else ""
+        _render_table(word or "")
+
+
 def mount(
     font_big=None,
     on_code=None,
@@ -138,7 +184,7 @@ def mount(
     with dpg.group(horizontal=True):
         if _ON_TOGGLE_SIDEBAR is not None:
             dpg.add_button(
-                label="◀ 侧栏", tag="prob_toggle_side_btn",
+                label="<< 侧栏", tag="prob_toggle_side_btn",
                 width=62, height=28, callback=_ON_TOGGLE_SIDEBAR,
             )
         dpg.add_text(" 持有周期:", color=(255, 210, 110))
@@ -163,6 +209,12 @@ def mount(
                 label="重置框高", width=68, height=26,
                 callback=on_reset_layout,
             )
+        ui_icons.add_icon("settings", size=18)
+        dpg.add_button(
+            label="系统设置 (AI / 数据源 / QMT)",
+            width=192, height=26,
+            callback=lambda: _open_sys_settings(),
+        )
 
     # ---- 1. 顶部：专业终端 HUD 6格核心指标看板 + 策略精要 (可上下拖拽调节高度) ----
     with dpg.child_window(
@@ -251,6 +303,13 @@ def mount(
             default_value="按实战胜率(三重屏障)", width=165, tag="prob_sort_combo",
             callback=_on_sort_change,
         )
+        ui_icons.add_icon("bank", size=18)
+        dpg.add_button(
+            label="★ 一键按建议买卖", tag="prob_oneclick_trade_btn",
+            width=132, height=28,
+            callback=lambda: _on_open_one_click_trade(),
+        )
+        ui_icons.add_icon("refresh", size=18)
         dpg.add_button(
             label="重算三周期模型", tag="prob_run_btn",
             callback=_on_run, width=116, height=28,
@@ -259,7 +318,8 @@ def mount(
 
     # ---- 2b. 本地 AI 自然语言选股栏 (调用本地 config.json 模型 + 多因子/PIT财报/分红/排雷共振过滤) ----
     with dpg.group(horizontal=True):
-        dpg.add_text("🤖 AI选股:", color=(255, 215, 110))
+        ui_icons.add_icon("ai", size=18)
+        dpg.add_text("AI选股:", color=(255, 215, 110))
         dpg.add_input_text(
             tag="prob_ai_query_in",
             hint="输入自然语言选股条件，如：市盈率历史百分位30%以下，业绩持续增长的大蓝筹股",
@@ -269,11 +329,12 @@ def mount(
             callback=lambda s, a: _on_ai_stock_screen(),
         )
         dpg.add_button(
-            label="🤖 AI 智能选股", tag="prob_ai_btn",
+            label="AI 智能选股", tag="prob_ai_btn",
             width=112, height=26,
             callback=lambda: _on_ai_stock_screen(),
         )
-        dpg.add_text(" 灵感:", color=(155, 195, 240))
+        ui_icons.add_icon("bolt", size=18)
+        dpg.add_text("灵感:", color=(155, 195, 240))
         for _lbl, _q in (
             ("红利低波蓝筹", "持续稳定分红、股息率高于3%、市盈率历史百分位30%以下的大蓝筹"),
             ("GARP成长低估", "PEG小于1、连续3个季度业绩增长、ROE大于12%的股票"),
@@ -286,12 +347,19 @@ def mount(
                 callback=lambda s, a, u: (dpg.set_value("prob_ai_query_in", u), _on_ai_stock_screen()),
             )
 
-    # ---- 3. 选中个股的四层诊断与执行计划卡片 (可上下拖拽调节高度) ----
+    # ---- 3. 选中个股的四层诊断与执行计划卡片 (支持图标+多色富文本与上下拖拽高度) ----
     with dpg.child_window(
         tag="prob_detail_box",
-        height=int(sh.get("prob_detail_box", 66)),
+        height=int(sh.get("prob_detail_box", 72)),
         border=True,
     ):
+        with dpg.group(horizontal=True, tag="prob_detail_rich_bar"):
+            ui_icons.add_icon("star", size=18)
+            dpg.add_text("个股四层诊断与执行计划", color=(255, 210, 110))
+            ui_icons.add_icon("shield", size=18)
+            dpg.add_text("ATR动态止损", color=(80, 215, 140))
+            ui_icons.add_icon("target", size=18)
+            dpg.add_text("目标止盈", color=(240, 90, 90))
         dpg.add_text(
             "单击任意一行查看【个股四层诊断 + 高阶驱动因子 + 主力资金流 + 止损/止盈计划】；双击代码直接打开 K 线图。",
             tag="prob_detail", wrap=1150, color=(230, 230, 230),
@@ -444,9 +512,9 @@ def _enrich_rows_with_funda(rows: list[dict]):
                 if et in ("股东增持", "股份回购", "股东减持") and summ not in cur_str:
                     if sev == "veto":
                         cur_veto.append(summ)
-                        cur_setups.append("🚨" + summ)
+                        cur_setups.append("[!]" + summ)
                     elif sev == "warn":
-                        cur_setups.append("⚠" + summ)
+                        cur_setups.append("[!]" + summ)
                     elif sev == "bull":
                         cur_setups.insert(0, "★" + summ)
             r["setups"] = cur_setups
@@ -743,11 +811,46 @@ def _render_table(word: str):
             dpg.add_text(f"{float(pos_pct):.1f}%", color=(150, 150, 150) if veto else (225, 225, 225))
             dpg.add_text(setup_str, color=setup_col)
             note = f"[{_CUR_HORIZON}日] 实战胜率{_pct(p_tb)} 止损{stop_loss:.2f} 止盈{take_profit:.2f} {setup_str}"
-            dpg.add_button(
-                label="+自选", width=50,
-                user_data=(code, name, close, note),
-                callback=lambda s, a, u: _ADD_WATCH(u) if _ADD_WATCH else None,
-            )
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="买入", width=42,
+                    user_data=(code, name, close, float(stop_loss), float(take_profit), float(pos_pct or 10.0), setup_str[:22]),
+                    callback=lambda s, a, u: _open_paper_buy(u),
+                )
+                dpg.add_button(
+                    label="+自选", width=46,
+                    user_data=(code, name, close, note),
+                    callback=lambda s, a, u: _ADD_WATCH(u) if _ADD_WATCH else None,
+                )
+
+
+def _open_paper_buy(u: tuple):
+    try:
+        from app.ui import paper_trade_panel
+        code, name, close, sl, tp, pos_p, reason = u
+        paper_trade_panel.open_quick_order(
+            code=code, direction="BUY", price=close,
+            stop_loss=sl, take_profit=tp, pos_pct=pos_p if pos_p > 0 else 10.0,
+            reason=reason, name=name,
+        )
+    except Exception as e:
+        print(f"[warn] 打开快捷下单窗失败: {e}")
+
+
+def _on_open_one_click_trade():
+    try:
+        from app.ui import paper_trade_panel
+        paper_trade_panel.open_quick_order_or_modal() if hasattr(paper_trade_panel, "open_quick_order_or_modal") else paper_trade_panel.open_one_click_modal()
+    except Exception as e:
+        print(f"[warn] 打开一键建议买卖窗失败: {e}")
+
+
+def _open_sys_settings():
+    try:
+        from app.ui import settings_dialog
+        settings_dialog.open_settings_dialog()
+    except Exception as e:
+        print(f"[warn] 打开系统设置失败: {e}")
 
 
 def _render_ledger_rows(led_rows: list[dict]):
@@ -875,7 +978,7 @@ def _on_ai_stock_screen():
     _AI_SORT_TOUCHED = False
     if dpg.does_item_exist("prob_ai_btn"):
         dpg.configure_item("prob_ai_btn", enabled=False)
-    _set("prob_status", f"🤖 正在调用本地 AI 解析选股条件...")
+    _set("prob_status", f"正在调用本地 AI 解析选股条件...")
 
     def worker():
         global _AI_ROWS, _VIEW_MODE
@@ -888,10 +991,10 @@ def _on_ai_stock_screen():
                     _AI_ROWS = list(top_rows or [])
                     _VIEW_MODE = "ai"
                     fnl = spec.get("funnel") or f"命中 {total_n} 只"
-                    _set("prob_status", f"🤖 {fnl} (正在调用本地 AI 生成解读...)")
+                    _set("prob_status", f"{fnl} (正在调用本地 AI 生成解读...)")
                     _set(
                         "prob_detail",
-                        f"🤖 AI 选股条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n正在调用本地 AI 模型生成组合画像与精选看点...",
+                        f"AI 选股条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n正在调用本地 AI 模型生成组合画像与精选看点...",
                     )
                     _render_table("")
                 _dispatch_ui(_do_early)
@@ -906,16 +1009,16 @@ def _on_ai_stock_screen():
             def apply_ui():
                 global _AI_ROWS, _VIEW_MODE
                 if not res.get("ok"):
-                    _set("prob_status", f"⚠️ {res.get('error')}")
+                    _set("prob_status", f"[!]  {res.get('error')}")
                     return
                 _AI_ROWS = list(res.get("rows") or [])
                 _VIEW_MODE = "ai"
                 spec = res.get("spec") or {}
                 fnl = spec.get("funnel") or f"命中 {res.get('total_matched', len(_AI_ROWS))} 只"
-                _set("prob_status", f"🤖 {fnl}")
+                _set("prob_status", f"{fnl}")
                 _set(
                     "prob_detail",
-                    f"🤖 AI 选股条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n{res.get('ai_summary', '')}",
+                    f"AI 选股条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n{res.get('ai_summary', '')}",
                 )
                 _render_table("")
 
@@ -968,10 +1071,10 @@ def _show_detail(row: dict):
         bits.append(f"{d.get('name')}(z={d.get('z')}) {side}")
     why = "；".join(bits) if bits else "无显著偏离特征"
     veto = row.get("veto") or []
-    veto_txt = f" | 🚨排雷拦截: {'、'.join(veto)}" if veto else " | ✅排雷通过"
+    veto_txt = f" | [!]排雷拦截: {'、'.join(veto)}" if veto else " | [√]排雷通过"
     h_evs = row.get("holder_events") or []
     sh_only = [x for x in h_evs if ("增持" in x or "减持" in x or "回购" in x or "解禁" in x)]
-    sh_txt = f" | 🏢股东/回购动态: {' · '.join(sh_only[:3])}" if sh_only else ""
+    sh_txt = f" | 股东/回购动态: {' · '.join(sh_only[:3])}" if sh_only else ""
     inflow = row.get("net_inflow_yi")
     big_r = row.get("net_big_ratio")
     flow_txt = f" | 主力净流: {float(inflow):+.2f}亿(大单净比{float(big_r)*100:+.1f}%)" if (inflow is not None and big_r is not None) else ""
@@ -991,14 +1094,54 @@ def _show_detail(row: dict):
     val_txt = (" | " + " · ".join(val_parts)) if val_parts else ""
     subsec = row.get("subsector") or row.get("industry") or ""
     setups = "、".join(row.get("setups") or []) or "未触发极值形态(仅作截面展示)"
+    try:
+        ui_icons.render_rich_line(
+            "prob_detail_rich_bar",
+            [
+                ("icon", "star", 18),
+                ("text", f"【{_CUR_HORIZON}日周期 · {row['code']} {row.get('name') or ''} · {subsec}】", (130, 205, 255)),
+                ("icon", "chart_up", 18),
+                ("text", f"实战胜率 {_pct(p_tb)} (盈亏比 {_num(row.get('payoff'))})", (245, 95, 95)),
+                ("icon", "target", 18),
+                ("text", f"挂单上限 {row.get('max_buy'):.2f} / 止盈 {row.get('take_profit'):.2f}", (255, 210, 110)),
+                ("icon", "shield", 18),
+                ("text", f"ATR止损 {row.get('stop_loss'):.2f}", (80, 215, 140)),
+                ("icon", "alert" if veto else "shield", 18),
+                ("text", f"排雷拦截: {'/'.join(veto[:2])}" if veto else "排雷通过", (245, 100, 90) if veto else (90, 220, 145)),
+            ],
+        )
+    except Exception:
+        pass
     _set(
         "prob_detail",
-        f"【{_CUR_HORIZON}日周期 · {row['code']} {row.get('name') or ''} · {subsec}】 "
         f"收盘 {float(row.get('close') or 0):.2f} (价格年分位 {_pct(row.get('pos250'))}){val_txt} | "
-        f"实战胜率(三重屏障) {_pct(p_tb)} | 条件胜率 {_pct(p_cond)} | 截面概率 {_pct(p_up)} | 盈亏比 {_num(row.get('payoff'))}{flow_txt}{sh_txt}{veto_txt}\n"
-        f"🎯 执行计划 → 挂单上限: {row.get('max_buy'):.2f} | 🛡️ 止损线: {row.get('stop_loss'):.2f} | "
-        f"🚩 目标止盈: {row.get('take_profit'):.2f} | 建议仓位: {row.get('pos_pct'):.1f}% | 形态: {setups} | 驱动: {why}",
+        f"条件胜率 {_pct(p_cond)} | 截面概率 {_pct(p_up)}{flow_txt}{sh_txt} | "
+        f"建议仓位: {row.get('pos_pct'):.1f}% | 形态: {setups} | 驱动: {why}",
     )
+
+    # 异步极速拉取该股实时五档买卖挂单、委比、内外盘与主力大单博弈定性并追加到诊断栏
+    target_code = str(row["code"]).zfill(6)
+
+    def _pull_ob():
+        try:
+            from app.trade import paper_broker as pb
+            q = pb.fetch_quote_fast(target_code, sync_kline=True)
+            if not q or not q.get("bids"):
+                return
+            b_str = " ".join(f"买{x['level']}:{x['price']:.2f}({x['vol_lots']}手)" for x in q["bids"][:3])
+            a_str = " ".join(f"卖{x['level']}:{x['price']:.2f}({x['vol_lots']}手)" for x in q["asks"][:3])
+            ob_line = (
+                f"收盘 {q['price']:.2f} ({q.get('chg_pct', 0):+.2f}% · 价格年分位 {_pct(row.get('pos250'))}){val_txt} | "
+                f"盘口定性: 【{q.get('orderbook_verdict', '')}】 | "
+                f"五档: [{b_str} / {a_str}] (委比{q.get('committee_ratio_pct', 0):+.1f}% · "
+                f"外盘{q.get('outer_vol_lots', 0)}手/内盘{q.get('inner_vol_lots', 0)}手 · "
+                f"大单买{q.get('big_buy_pct', 0):.1f}% vs 卖{q.get('big_sell_pct', 0):.1f}%){sh_txt}"
+            )
+            _dispatch_ui(lambda txt=ob_line: _set("prob_detail", txt))
+        except Exception:
+            pass
+
+    threading.Thread(target=_pull_ob, daemon=True).start()
 
 
 def _on_run():

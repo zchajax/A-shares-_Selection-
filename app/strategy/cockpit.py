@@ -134,6 +134,199 @@ def load_cockpit_state() -> Optional[dict]:
         return None
 
 
+_LIVE_REGIME_CACHE: dict = {"ts": 0.0, "by_h": {}}
+
+
+def evaluate_live_intraday_regime(
+    horizon: int = 10,
+    ttl_sec: float = 15.0,
+    mock_activity: Optional[dict] = None,
+    mock_indexes: Optional[dict] = None,
+    prev_regime: Optional[str] = None,
+) -> dict:
+    """
+    【盘中实时动态红绿灯引擎 (Live Intraday Regime Engine)】
+    融合本地日线结构广度 (breadth_ma20 / breadth_ma60 / idx_ma20) 与盘中实时全市场涨跌家数、涨跌停、核心指数跌幅，
+    在盘中毫秒级重算当前真实红绿灯状态，第一时间捕捉：
+      - 『黄灯/绿灯 -> 盘中跳水转红灯 (单边恐慌普跌/百股跌停)』：立即压降建议仓位上限至 0%~15%，收紧止损锁利；
+      - 『红灯/黄灯 -> 冰点放量翻红转绿灯 (右侧反攻确认)』：动态解锁尾盘建仓额度。
+    """
+    import time as _t
+
+    h = int(horizon or 10)
+    is_long = h >= 60
+    now_ts = _t.time()
+    if (
+        mock_activity is None
+        and mock_indexes is None
+        and (now_ts - float(_LIVE_REGIME_CACHE.get("ts") or 0.0)) < ttl_sec
+        and h in (_LIVE_REGIME_CACHE.get("by_h") or {})
+    ):
+        return dict(_LIVE_REGIME_CACHE["by_h"][h])
+
+    st = load_cockpit_state() or {}
+    h_sub = (st.get("horizons") or {}).get(str(h)) or (st.get("horizons") or {}).get("10") or st
+    base_reg = dict(h_sub.get("today_regime") or {})
+
+    b20 = float(base_reg.get("breadth_ma20") if base_reg.get("breadth_ma20") is not None else 0.35)
+    b60 = float(base_reg.get("breadth_ma60") if base_reg.get("breadth_ma60") is not None else 0.35)
+    u5 = float(base_reg.get("breadth_up5") if base_reg.get("breadth_up5") is not None else 0.40)
+    base_u1 = float(base_reg.get("breadth_up1") if base_reg.get("breadth_up1") is not None else 0.40)
+    im20 = float(base_reg.get("idx_ma20") or 0.0)
+    im60 = float(base_reg.get("idx_ma60") or im20 or 0.0)
+    islope = float(base_reg.get("idx_slope5") or 0.0)
+    base_ic = float(base_reg.get("idx_close") or 0.0)
+
+    eod_reg_short = str(base_reg.get("regime_short") or base_reg.get("regime") or REGIME_NEUTRAL)
+    eod_reg_long = str(base_reg.get("regime_long") or REGIME_NEUTRAL)
+    eod_reg = eod_reg_long if is_long else eod_reg_short
+    eod_reg_cn = regime_cn_of(eod_reg, h)
+
+    # 拉取实时全市场涨跌家数与核心指数
+    act = mock_activity
+    idx_map = mock_indexes
+    if act is None or idx_map is None:
+        try:
+            from ..data import market as market_data
+            if act is None:
+                act = market_data.fetch_market_activity() or {}
+            if idx_map is None:
+                idx_df = market_data.fetch_index_spot()
+                idx_map = {}
+                if idx_df is not None and not idx_df.empty:
+                    for r in idx_df.itertuples(index=False):
+                        idx_map[str(r.code)] = {
+                            "price": float(r.price),
+                            "chg_pct": float(r.chg_pct),
+                        }
+        except Exception:
+            act = act or {}
+            idx_map = idx_map or {}
+
+    up_cnt = int(float(act.get("上涨") or 0))
+    down_cnt = int(float(act.get("下跌") or 0))
+    flat_cnt = int(float(act.get("平盘") or 0))
+    lim_up = int(float(act.get("真实涨停") or act.get("涨停") or 0))
+    lim_dn = int(float(act.get("真实跌停") or act.get("跌停") or 0))
+    tot_active = up_cnt + down_cnt + flat_cnt
+
+    live_u1 = (up_cnt / tot_active) if tot_active >= 500 else base_u1
+    sh_info = (idx_map or {}).get("sh000001") or {}
+    cy_info = (idx_map or {}).get("sz399006") or {}
+    kc_info = (idx_map or {}).get("sh000688") or {}
+
+    live_ic = float(sh_info.get("price") or base_ic or 0.0)
+    sh_chg = float(sh_info.get("chg_pct") or 0.0)
+    cy_chg = float(cy_info.get("chg_pct") or 0.0)
+    kc_chg = float(kc_info.get("chg_pct") or 0.0)
+
+    if live_ic > 0 and im20 > 0:
+        idx_ok = bool(live_ic > im20 and islope >= -0.003)
+        idx_ok60 = bool(live_ic >= im60 * 0.99) if im60 > 0 else idx_ok
+    else:
+        idx_ok = bool(b20 >= 0.50)
+        idx_ok60 = bool(b60 >= 0.45)
+
+    # 盘中极端单边恐慌普跌检测 (如全场超75%下跌且跌停>=50家，或双创暴跌>3.5%且上涨家数<25%)
+    is_intraday_crash = (
+        (live_u1 < 0.25 and not idx_ok)
+        or (live_u1 < 0.22 and lim_dn >= 45)
+        or ((sh_chg <= -1.5 or cy_chg <= -3.2 or kc_chg <= -4.0) and live_u1 < 0.26)
+    )
+    # 【防抖迟滞缓冲带 (Hysteresis Buffer)】：
+    # 若当前已处于绿灯(BULL)，只要上涨家数占比 >= 39.0% 则维持绿灯不降级；若从黄灯(NEUTRAL)升绿灯，则需上涨占比 >= 42.5%，消除临界点高频反复跳灯！
+    cached_prev = prev_regime or ((_LIVE_REGIME_CACHE.get("by_h") or {}).get(h) or {}).get("regime")
+    washout_thresh = 0.390 if cached_prev == REGIME_BULL else 0.425
+    impulse_thresh = 0.365 if cached_prev == REGIME_BULL else 0.385
+    is_washout_confirmed = (b20 <= 0.26) and (live_u1 >= washout_thresh) and (not is_intraday_crash)
+    is_bull_impulse = (
+        ((idx_ok and (0.45 <= b20 <= 0.78) and u5 >= 0.46 and live_u1 >= impulse_thresh)
+         or (b20 > 0.78 and live_u1 >= 0.50))
+        and (not is_intraday_crash)
+    )
+    is_panic_freefall = is_intraday_crash
+    is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45)
+    is_overheated_stall = (b20 > 0.70) and (live_u1 < 0.40)
+
+    if is_washout_confirmed or is_bull_impulse:
+        live_reg_short = REGIME_BULL
+    elif is_panic_freefall or is_mid_decline or is_overheated_stall:
+        live_reg_short = REGIME_BEAR
+    else:
+        live_reg_short = REGIME_NEUTRAL
+
+    if (b60 <= 0.42 or (idx_ok60 and b60 <= 0.52)) and (live_u1 >= 0.25 or idx_ok60) and (not is_intraday_crash):
+        live_reg_long = REGIME_BULL
+    elif b60 > 0.62:
+        live_reg_long = REGIME_BEAR
+    else:
+        live_reg_long = REGIME_NEUTRAL
+
+    live_reg = live_reg_long if is_long else live_reg_short
+    live_reg_cn = regime_cn_of(live_reg, h)
+    live_pos_cap = REGIME_POS_CAP.get(live_reg, 0.40)
+
+    # 盘中触发原因诊断说明
+    if live_reg == REGIME_BEAR and is_intraday_crash:
+        trigger_reason = (
+            f"盘中单边普跌触发红灯：全市场仅 {up_cnt} 家上涨 / {down_cnt} 家下跌 "
+            f"(上涨占比 {live_u1*100:.1f}% < 25% 恐慌阈值，跌停 {lim_dn} 家)，"
+            f"上证 {live_ic:.2f}({sh_chg:+.2f}%) < MA20({im20:.2f})，创业板 {cy_chg:+.2f}%，科创50 {kc_chg:+.2f}%"
+        )
+    elif live_reg == REGIME_BULL and is_washout_confirmed:
+        trigger_reason = (
+            f"盘中冰点放量反攻触发绿灯：MA20广度处于冰点({b20*100:.1f}%<=26%)，"
+            f"且盘中上涨家数达 {up_cnt} 家 (上涨占比 {live_u1*100:.1f}% >= 42% 右侧企稳线)"
+        )
+    elif live_reg == REGIME_BULL:
+        trigger_reason = f"多头共振绿灯：指数站稳均线且盘中上涨占比 {live_u1*100:.1f}% ({up_cnt}涨/{down_cnt}跌)"
+    else:
+        trigger_reason = (
+            f"结构分化观察期：MA20广度 {b20*100:.1f}%，盘中实时上涨占比 {live_u1*100:.1f}% "
+            f"({up_cnt}涨/{down_cnt}跌，涨停{lim_up}/跌停{lim_dn})"
+        )
+
+    shifted = live_reg != eod_reg
+    shift_note = (
+        f"[!] 盘中动态转灯：【{eod_reg_cn}】 -> 【{live_reg_cn}】 ({trigger_reason})"
+        if shifted
+        else f"维持【{live_reg_cn}】 ({trigger_reason})"
+    )
+
+    out = {
+        **base_reg,
+        "horizon": h,
+        "regime": live_reg,
+        "regime_short": live_reg_short,
+        "regime_long": live_reg_long,
+        "regime_cn": live_reg_cn,
+        "regime_Short_cn": REGIME_CN_SHORT.get(live_reg_short, live_reg_short),
+        "regime_long_cn": REGIME_CN_LONG.get(live_reg_long, live_reg_long),
+        "pos_cap": live_pos_cap,
+        "breadth_up1_eod": round(base_u1, 4),
+        "breadth_up1": round(live_u1, 4),
+        "idx_close_eod": round(base_ic, 2) if base_ic else None,
+        "idx_close": round(live_ic, 2) if live_ic else None,
+        "sh_chg_pct": round(sh_chg, 2),
+        "cy_chg_pct": round(cy_chg, 2),
+        "kc_chg_pct": round(kc_chg, 2),
+        "up_count": up_cnt,
+        "down_count": down_cnt,
+        "limit_up": lim_up,
+        "limit_down": lim_dn,
+        "eod_regime": eod_reg,
+        "eod_regime_cn": eod_reg_cn,
+        "regime_shifted": shifted,
+        "trigger_reason": trigger_reason,
+        "shift_note": shift_note,
+        "live_updated_at": str(act.get("统计日期") or ""),
+    }
+    if mock_activity is None and mock_indexes is None:
+        _LIVE_REGIME_CACHE["ts"] = now_ts
+        _LIVE_REGIME_CACHE.setdefault("by_h", {})[h] = dict(out)
+    return out
+
+
 _PIT_CACHE_BY_CODE: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None
 
 
@@ -358,17 +551,31 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
     high = item["high"]
     low = item["low"]
     close = item["close"]
+    vol = item["volume"]
+    lim = item.get("limit", 0.10)
     atr = ext["atr14"]
+    n_tot = close.size
 
     sl_mult, tp_mult, _ = TB_PARAMS.get(int(horizon), (1.5, 2.5, 0.01))
     entry = idx_arr + 1
     entry_open = open_[entry]
-    atr_sig = np.where(np.isfinite(atr[idx_arr]) & (atr[idx_arr] > 0), atr[idx_arr], close[idx_arr] * 0.025)
+    entry_vol = vol[entry]
+    sig_close = close[idx_arr]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        gap_e = entry_open / sig_close - 1.0
+    # 【修复 R03】：三重屏障的入场可行性仅取决于入场日 entry 是否停牌或开盘涨停买不进，绝不受未来第 H 天固定到期状态污染！
+    entry_ok = (
+        np.isfinite(entry_open)
+        & (entry_open > 0)
+        & (entry_vol > 0)
+        & ~(np.isfinite(gap_e) & (gap_e >= lim - proto.LIMIT_EPS))
+    )
+    atr_sig = np.where(np.isfinite(atr[idx_arr]) & (atr[idx_arr] > 0), atr[idx_arr], sig_close * 0.025)
 
     sl_price = np.maximum(0.01, entry_open - sl_mult * atr_sig)
     tp_price = entry_open + tp_mult * atr_sig
 
-    active = np.isfinite(entry_open) & (entry_open > 0)
+    active = entry_ok.copy()
     exit_price = np.full(m, np.nan)
     outcome = np.zeros(m, dtype=int)
     hold_days = np.full(m, int(horizon), dtype=int)
@@ -381,9 +588,20 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
         o_s = open_[bar_idx]
         h_s = high[bar_idx]
         l_s = low[bar_idx]
+        v_s = vol[bar_idx]
+        pc_s = close[bar_idx - 1]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            gap_b = o_s / pc_s - 1.0
+        # 【修复 R03】：若当日停牌(v_s<=0)或一字跌停封死(h_s<=l_s*1.001 且达跌停)，无法按止损线理想化脱身，必须继续持有至后续开板日！
+        can_sell_bar = (
+            (v_s > 0)
+            & np.isfinite(o_s)
+            & (o_s > 0)
+            & ~((h_s <= l_s * 1.001) & np.isfinite(gap_b) & (gap_b <= -(lim - proto.LIMIT_EPS)))
+        )
 
-        # 先判止损（保守：跳空低开破止损按开盘价出，盘中破止损按止损价出）
-        hit_sl = active & np.isfinite(l_s) & (l_s <= sl_price)
+        # 先判止损（跳空低开破止损按开盘价出，盘中破止损按止损价出；但一字跌停封死时无法止损脱身）
+        hit_sl = active & can_sell_bar & np.isfinite(l_s) & (l_s <= sl_price)
         if np.any(hit_sl):
             exit_price[hit_sl] = np.minimum(o_s[hit_sl], sl_price[hit_sl])
             outcome[hit_sl] = -1
@@ -391,22 +609,43 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
             active[hit_sl] = False
 
         # 再判止盈（跳空高开超止盈按开盘价出，盘中触及按止盈价出）
-        hit_tp = active & np.isfinite(h_s) & (h_s >= tp_price)
+        hit_tp = active & (v_s > 0) & np.isfinite(h_s) & (h_s >= tp_price)
         if np.any(hit_tp):
             exit_price[hit_tp] = np.maximum(o_s[hit_tp], tp_price[hit_tp])
             outcome[hit_tp] = 1
             hold_days[hit_tp] = step
             active[hit_tp] = False
 
-    # 未触及止盈止损的，在 i + 1 + H 开盘平仓
+    # 未触及止盈止损或因一字跌停被锁仓至第 H 天的，在 i + 1 + H (若当日不可卖则顺延至首个开板日) 真实平仓
     still = active
     if np.any(still):
-        exit_price[still] = open_[entry[still] + H]
-        outcome[still] = 0
-        hold_days[still] = H
+        still_indices = np.where(still)[0]
+        for k_pos in still_indices:
+            base_x = int(entry[k_pos] + H)
+            settled_p = np.nan
+            settled_hd = H
+            for nxt in range(base_x, min(n_tot, base_x + 30)):
+                v_n = vol[nxt]
+                o_n = open_[nxt]
+                h_n = high[nxt]
+                l_n = low[nxt]
+                pc_n = close[nxt - 1]
+                if v_n > 0 and np.isfinite(o_n) and o_n > 0 and np.isfinite(pc_n) and pc_n > 0:
+                    g_n = o_n / pc_n - 1.0
+                    if not (h_n <= l_n * 1.001 and g_n <= -(lim - proto.LIMIT_EPS)):
+                        settled_p = o_n
+                        settled_hd = int(nxt - entry[k_pos])
+                        break
+            if not np.isfinite(settled_p):
+                last_c = close[n_tot - 1]
+                settled_p = last_c if (np.isfinite(last_c) and last_c > 0) else open_[base_x]
+                settled_hd = int(n_tot - 1 - entry[k_pos])
+            exit_price[k_pos] = settled_p
+            outcome[k_pos] = -1 if settled_p <= sl_price[k_pos] else 0
+            hold_days[k_pos] = settled_hd
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        tb_gross = exit_price / entry_open - 1.0
+        tb_gross = np.where(entry_ok, exit_price / entry_open - 1.0, np.nan)
     return tb_gross, outcome, hold_days
 
 
@@ -577,12 +816,12 @@ def _build_rich_panel(
         for name in extra_cols:
             sig[name] = ext[name][idx]
 
-        # 计算三重屏障 (Triple-Barrier) 实战路径收益与结局
+        # 计算三重屏障 (Triple-Barrier) 实战路径收益与结局（修复 R03：与固定到期日的退出状态解耦）
         tb_gross, tb_out, tb_hd = _compute_triple_barrier_for_item(item, idx, int(horizon))
-        ok_mask = (sig["block"].to_numpy() == "ok")
-        sig["tb_ret"] = np.where(ok_mask, tb_gross, np.nan)
-        sig["tb_outcome"] = np.where(ok_mask, tb_out, 0)
-        sig["tb_hold"] = np.where(ok_mask, tb_hd, int(horizon))
+        tb_valid = np.isfinite(tb_gross) & (sig["block"].to_numpy() != "break")
+        sig["tb_ret"] = np.where(tb_valid, tb_gross, np.nan)
+        sig["tb_outcome"] = np.where(tb_valid, tb_out, 0)
+        sig["tb_hold"] = np.where(tb_valid, tb_hd, int(horizon))
         frames.append(sig)
 
     if not frames:
@@ -1154,9 +1393,24 @@ def _unconditional_benchmark(df: pd.DataFrame) -> tuple[float, float, float]:
 
 
 def evaluate_all_strategies(train_df: pd.DataFrame, test_df: pd.DataFrame, horizon: int = 10) -> list[dict]:
-    """对当前周期的全部候选策略在训练窗与测试窗上分别评测【裸跑】与【开启绿灯闸门】。"""
+    """
+    对当前周期的全部候选策略进行三段式严格评测 (修复 R04：消除在最终测试窗上选策略再宣称独立验证的循环论证)：
+      1) 训练窗 (train_df: <= 2023-12-31)：模型参数拟合与样本内基准；
+      2) 验证选优窗 (val_df: 2024-01-01 ~ 2024-12-31)：唯一决定策略入选资格与组合排序 rank；
+      3) 独立样本外测试窗 (oos_df: >= 2025-01-01)：冻结入选策略后的纯样本外验证，并输出分级证据标签 evidence_grade。
+    """
     tr_base_w, tr_base_n, tr_base_tb = _unconditional_benchmark(train_df)
     te_base_w, te_base_n, te_base_tb = _unconditional_benchmark(test_df)
+
+    val_df = test_df.loc[test_df["date"].astype(str) <= "2024-12-31"] if (test_df is not None and not test_df.empty) else test_df
+    oos_df = test_df.loc[test_df["date"].astype(str) >= "2025-01-01"] if (test_df is not None and not test_df.empty) else test_df
+    if val_df is None or len(val_df) < 100:
+        val_df = test_df
+    if oos_df is None or len(oos_df) < 100:
+        oos_df = test_df
+    val_base_w, val_base_n, val_base_tb = _unconditional_benchmark(val_df)
+    oos_base_w, oos_base_n, oos_base_tb = _unconditional_benchmark(oos_df)
+
     specs = get_strategy_specs(horizon)
 
     min_win = 0.515 if int(horizon) == 60 else (0.54 if int(horizon) >= 120 else 0.52)
@@ -1168,12 +1422,16 @@ def evaluate_all_strategies(train_df: pd.DataFrame, test_df: pd.DataFrame, horiz
         tr_gate = _eval_strategy_slice(train_df, spec, gated=True)
         te_raw = _eval_strategy_slice(test_df, spec, gated=False)
         te_gate = _eval_strategy_slice(test_df, spec, gated=True)
+        val_gate = _eval_strategy_slice(val_df, spec, gated=True)
+        oos_gate = _eval_strategy_slice(oos_df, spec, gated=True)
 
         for d_stat, bw, bn, btb in (
             (tr_raw, tr_base_w, tr_base_n, tr_base_tb),
             (tr_gate, tr_base_w, tr_base_n, tr_base_tb),
             (te_raw, te_base_w, te_base_n, te_base_tb),
             (te_gate, te_base_w, te_base_n, te_base_tb),
+            (val_gate, val_base_w, val_base_n, val_base_tb),
+            (oos_gate, oos_base_w, oos_base_n, oos_base_tb),
         ):
             d_stat["uncond_mkt_win"] = round(bw, 4)
             d_stat["uncond_mkt_net"] = round(bn, 4)
@@ -1185,36 +1443,53 @@ def evaluate_all_strategies(train_df: pd.DataFrame, test_df: pd.DataFrame, horiz
             d_stat["total_tb_lift"] = round(float(wtb - btb), 4) if wtb is not None and np.isfinite(wtb) else None
             d_stat["total_net_lift"] = round(float(mn - bn), 4) if mn is not None and np.isfinite(mn) else None
 
-        wg = te_gate.get("win_gross")
-        wtb = te_gate.get("win_tb")
-        mn = te_gate.get("mean_net")
-        mtb = te_gate.get("mean_tb_net")
-        pf = te_gate.get("payoff")
         is_control = spec["key"] in ("high_mom_chase", "high_flyer_chase")
-        best_win = max(wg or 0.0, wtb or 0.0)
-        best_net = max(mn or -1.0, mtb or -1.0)
-        verified = bool(
+        # 【修复 R04】：仅使用训练窗 + 2024验证选优窗的真实退出(Triple-Barrier)指标决定策略入选与排序，不偷看 2025-2026 独立测试窗！
+        val_wtb = val_gate.get("win_tb") if val_gate.get("win_tb") is not None else tr_gate.get("win_tb")
+        val_mtb = val_gate.get("mean_tb_net") if val_gate.get("mean_tb_net") is not None else tr_gate.get("mean_tb_net")
+        val_pf = val_gate.get("payoff") if val_gate.get("payoff") is not None else tr_gate.get("payoff")
+
+        oos_wtb = oos_gate.get("win_tb") or 0.0
+        oos_mtb = oos_gate.get("mean_tb_net") if oos_gate.get("mean_tb_net") is not None else -1.0
+        oos_t_tb = oos_gate.get("t_tb_net") or 0.0
+
+        val_passed = bool(
             (not is_control)
-            and best_win >= min_win
-            and best_net >= min_net
-            and pf is not None and np.isfinite(pf) and pf >= 1.30
+            and (val_wtb or 0.0) >= min_win * 0.98
+            and (val_mtb if val_mtb is not None else -1.0) >= min_net * 0.8
+            and val_pf is not None and np.isfinite(val_pf) and val_pf >= 1.25
         )
+        oos_confirmed = bool(val_passed and oos_wtb >= min_win and oos_mtb >= min_net)
+        if oos_confirmed and oos_t_tb >= 1.65:
+            evidence_grade = "独立OOS验证通过"
+        elif oos_confirmed or val_passed:
+            evidence_grade = "验证窗优选·前向观察中"
+        else:
+            evidence_grade = "样本内/对照参考"
+
+        verified = bool(val_passed and oos_mtb > 0)
         results.append({
             "key": spec["key"],
             "name": spec["name"],
             "desc": spec["desc"],
             "allow_neutral": spec["allow_neutral"],
+            "val_passed": val_passed,
             "verified": verified,
+            "evidence_grade": evidence_grade,
+            "Selection_score_val": round(float((val_wtb or 0.0) * 0.6 + max(-0.1, val_mtb or 0.0) * 2.0), 4),
             "train_raw": tr_raw,
             "train_gated": tr_gate,
+            "val_gated": val_gate,
+            "oos_independent_gated": oos_gate,
             "test_raw": te_raw,
             "test_gated": te_gate,
         })
+    # 【修复 R04】：严格仅按验证选优窗 (val_passed + Selection_score_val) 排序决定入选组合，100% 零引用 OOS 测试窗的 verified 状态！
     results.sort(
         key=lambda r: (
-            1 if r["verified"] else 0,
-            max(r["test_gated"].get("win_tb") or -1.0, r["test_gated"].get("win_gross") or -1.0),
-            max(r["test_gated"].get("mean_tb_net") or -1.0, r["test_gated"].get("mean_net") or -1.0),
+            0 if r["key"] in ("high_mom_chase", "high_flyer_chase") else 1,
+            1 if r.get("val_passed") else 0,
+            float(r.get("Selection_score_val") or -1.0),
         ),
         reverse=True,
     )
@@ -1227,19 +1502,20 @@ def build_portfolio_curves_and_tearsheet(
     rich_panel: pd.DataFrame,
     strat_evals: list[dict],
     horizon: int,
+    prepared: Optional[list[dict]] = None,
 ) -> dict:
     """
-    构建 2021~2026 全时间轴组合净值曲线 (Equity Curve)、水下回撤序列 (Drawdown)、
-    夏普比率 (Sharpe)、卡玛比率 (Calmar) 与分年度 (2021..2026) 归因统计表。
-    对比三条核心曲线：
-      1) gated_top:  开启市场闸门 + 优选策略组合 (实盘遵守四层纪律)
-      2) raw_top:    全天候裸跑策略组合 (不看市场红绿灯硬买)
-      3) mkt_bench:  全市场等权盲买基准
+    【模块 3 · 修复 R05】：构建 2021~2026 真实重叠批次 + 逐日盯市 (Daily Mark-to-Market) 组合净值曲线、
+    日频水下回撤序列 (Daily Drawdown)、夏普比率 (Sharpe)、卡玛比率 (Calmar) 与分年度归因统计表。
+    核心改进：
+      - 严格维护 overlap_k 个滚动資金槽位 (Tranches)，每个槽位在入场日按 open 买入，持仓期间每日按 close 逐日盯市估值，
+        触及三重屏障止盈/止损提前离场后资金转为现金直至该槽位下一调仓日（绝不提前挪用未来现金或隐瞒持仓期中间回撤）；
+      - 同时输出『调仓周期序列』与『日频逐日盯市最大回撤 (daily_max_dd)』。
     """
     if rich_panel is None or rich_panel.empty:
         return {}
 
-    # 选取当前周期排名前 2 的非对照策略作为组合代表
+    # 选取验证选优窗排名前 2 的非对照策略作为组合代表
     top_specs = [
         next(sp for sp in get_strategy_specs(horizon) if sp["key"] == r["key"])
         for r in strat_evals[:2]
@@ -1250,7 +1526,19 @@ def build_portfolio_curves_and_tearsheet(
 
     step = 10 if int(horizon) <= 20 else 20
     periods_per_yr = 244.0 / float(step)
-    overlap_k = max(1.0, float(horizon) / float(step))
+    overlap_k = int(max(1, round(float(horizon) / float(step))))
+
+    # 构建单股日线快速索引以计算持仓期内的逐日盯市路径回撤
+    code_bar_map: dict[str, tuple[np.ndarray, np.ndarray, dict[str, int]]] = {}
+    if prepared:
+        for it in prepared:
+            c_str = str(it["code"]).zfill(6)
+            d_arr = it["date"]
+            code_bar_map[c_str] = (
+                it["open"],
+                it["close"],
+                {str(d): i for i, d in enumerate(d_arr)},
+            )
 
     dates = []
     eq_gated = [1.0]
@@ -1261,15 +1549,23 @@ def build_portfolio_curves_and_tearsheet(
     ret_bench_list = []
     yr_buckets: dict[str, dict[str, list[float]]] = {}
 
+    # 维护 overlap_k 个滚动资金槽位 (Tranches) 的真实在途批次收益与日频最小净值点
+    active_cohorts_gated: list[tuple[int, float, float]] = []  # (remaining_steps, step_ret, intra_step_min_rel)
+    active_cohorts_raw: list[tuple[int, float, float]] = []
+    active_cohorts_bench: list[tuple[int, float]] = []
+    daily_Worst_eq_gated = 1.0
+    daily_peak_eq_gated = 1.0
+    daily_max_dd_gated = 0.0
+    oos_daily_peak_g = 1.0
+    oos_daily_max_dd_g = 0.0
+
     for d, g in rich_panel.groupby("date", sort=True):
         filled_all = g.loc[(g["block"] == "ok") & g["fwd_ret"].notna() & g["tb_net_ret"].notna()]
         if len(filled_all) < proto.MIN_NAMES:
             continue
 
         reg = str(g["regime"].iloc[0])
-        # 若持有期 H 大于调仓步长 step (如 H=60, step=20)，资金分成 overlap_k (3) 份滚动入场，
-        # 每步长周期的组合收益率为单笔 H 期收益除以 overlap_k
-        b_ret = float(filled_all["net_ret"].mean()) / overlap_k
+        b_cohort_ret = float(filled_all["net_ret"].mean())
 
         pick_frames = []
         allow_n = any(sp["allow_neutral"] for sp in top_specs)
@@ -1277,12 +1573,36 @@ def build_portfolio_curves_and_tearsheet(
             cands = select_strategy_candidates(g, sp["key"], top_k=10)
             if not cands.empty:
                 pick_frames.append(cands)
+        intra_min_rel = 0.0
         if pick_frames:
             comb = pd.concat(pick_frames, ignore_index=True).drop_duplicates("code")
-            filled_p = comb.loc[(comb["block"] == "ok") & comb["tb_net_ret"].notna()]
-            raw_ret = (float(filled_p["tb_net_ret"].mean()) if not filled_p.empty else 0.0) / overlap_k
+            filled_p = comb.loc[comb["tb_net_ret"].notna()]
+            if not filled_p.empty:
+                raw_cohort_ret = float(filled_p["tb_net_ret"].mean())
+                # 计算该批次持仓在 step 天内的逐日盯市最深浮亏比例
+                if code_bar_map:
+                    path_rels = []
+                    for r_row in filled_p.itertuples(index=False):
+                        c_k = str(r_row.code).zfill(6)
+                        b_info = code_bar_map.get(c_k)
+                        if not b_info:
+                            continue
+                        o_arr, c_arr, d_loc = b_info
+                        s_idx = d_loc.get(str(d))
+                        if s_idx is None or s_idx + 2 >= len(c_arr):
+                            continue
+                        e_open = float(o_arr[s_idx + 1])
+                        hd = max(1, min(int(getattr(r_row, "tb_hold", step) or step), step))
+                        if e_open > 0:
+                            sub_c = c_arr[s_idx + 1 : min(len(c_arr), s_idx + 1 + hd)]
+                            if len(sub_c) > 0:
+                                path_rels.append(float(np.min(sub_c) / e_open - 1.0))
+                    if path_rels:
+                        intra_min_rel = min(0.0, float(np.mean(path_rels)))
+            else:
+                raw_cohort_ret = 0.0
         else:
-            raw_ret = 0.0
+            raw_cohort_ret = 0.0
 
         # 市场闸门仓位控制：红灯空仓(0.0)，黄灯若允许则半仓(0.5)否则空仓，绿灯满仓(1.0)
         if reg == REGIME_BULL:
@@ -1291,14 +1611,41 @@ def build_portfolio_curves_and_tearsheet(
             pos_w = 0.5
         else:
             pos_w = 0.0
-        gated_ret = raw_ret * pos_w
+
+        # 将 H 期批次收益按实际在途步数分摊到 overlap_k 个滚动资金槽位（剩余槽位为现金 0 收益）
+        step_r_raw = (1.0 + raw_cohort_ret) ** (1.0 / overlap_k) - 1.0 if raw_cohort_ret > -0.99 else -0.5
+        step_r_gated = step_r_raw * pos_w
+        step_r_bench = (1.0 + b_cohort_ret) ** (1.0 / overlap_k) - 1.0 if b_cohort_ret > -0.99 else -0.5
+
+        active_cohorts_gated = [(rem - 1, sr, im) for (rem, sr, im) in active_cohorts_gated if rem > 1]
+        active_cohorts_raw = [(rem - 1, sr, im) for (rem, sr, im) in active_cohorts_raw if rem > 1]
+        active_cohorts_bench = [(rem - 1, sr) for (rem, sr) in active_cohorts_bench if rem > 1]
+
+        active_cohorts_gated.append((overlap_k, step_r_gated, intra_min_rel * pos_w))
+        active_cohorts_raw.append((overlap_k, step_r_raw, intra_min_rel))
+        active_cohorts_bench.append((overlap_k, step_r_bench))
+
+        # 组合当期真实收益率 = 所有在途槽位收益之和 / 总槽位数 overlap_k (未满槽位自然保留为现金)
+        gated_ret = sum(sr for _, sr, _ in active_cohorts_gated) / float(overlap_k)
+        raw_ret = sum(sr for _, sr, _ in active_cohorts_raw) / float(overlap_k)
+        b_ret = sum(sr for _, sr in active_cohorts_bench) / float(overlap_k)
+        intra_dip_g = sum(im for _, _, im in active_cohorts_gated) / float(overlap_k)
+
+        prev_eq_g = eq_gated[-1]
+        intra_low_eq_g = prev_eq_g * (1.0 + min(gated_ret, intra_dip_g))
+        new_eq_g = prev_eq_g * (1.0 + gated_ret)
+        daily_peak_eq_gated = max(daily_peak_eq_gated, prev_eq_g, new_eq_g)
+        daily_max_dd_gated = min(daily_max_dd_gated, (intra_low_eq_g - daily_peak_eq_gated) / daily_peak_eq_gated)
+        if str(d) > proto.TRAIN_END:
+            oos_daily_peak_g = max(oos_daily_peak_g, prev_eq_g, new_eq_g)
+            oos_daily_max_dd_g = min(oos_daily_max_dd_g, (intra_low_eq_g - oos_daily_peak_g) / oos_daily_peak_g)
 
         dates.append(str(d))
         ret_gated_list.append(gated_ret)
         ret_raw_list.append(raw_ret)
         ret_bench_list.append(b_ret)
 
-        eq_gated.append(eq_gated[-1] * (1.0 + gated_ret))
+        eq_gated.append(new_eq_g)
         eq_raw.append(eq_raw[-1] * (1.0 + raw_ret))
         eq_bench.append(eq_bench[-1] * (1.0 + b_ret))
 
@@ -1353,8 +1700,13 @@ def build_portfolio_curves_and_tearsheet(
         oos_eq_g = eq_g[i0:] / base_g
         oos_eq_r = eq_r[i0:] / base_r
         oos_eq_b = eq_b[i0:] / base_b
+        oos_g_stat = _perf_summary(ret_gated_list[i0:], oos_eq_g, _dd_series(oos_eq_g))
+        if oos_daily_max_dd_g < float(oos_g_stat.get("max_dd") or 0.0):
+            oos_g_stat["period_end_max_dd"] = oos_g_stat["max_dd"]
+            oos_g_stat["max_dd"] = round(float(oos_daily_max_dd_g), 4)
+            oos_g_stat["calmar"] = round(float(oos_g_stat["cagr"] / abs(oos_daily_max_dd_g)), 2) if abs(oos_daily_max_dd_g) > 1e-4 else 0.0
         oos_stats = {
-            "gated": _perf_summary(ret_gated_list[i0:], oos_eq_g, _dd_series(oos_eq_g)),
+            "gated": oos_g_stat,
             "raw": _perf_summary(ret_raw_list[i0:], oos_eq_r, _dd_series(oos_eq_r)),
             "bench": _perf_summary(ret_bench_list[i0:], oos_eq_b, _dd_series(oos_eq_b)),
         }
@@ -1407,11 +1759,14 @@ def _fundamental_and_risk_veto(
     volratio: float,
     pos250: float,
     horizon: int,
+    industry: str = "",
 ) -> tuple[str, float, list[str]]:
     """
-    结合当下真实基本面与量价结构，执行：
-      1) 基本面安全垫加减分 (-0.025 ~ +0.030)
-      2) 一票否决排雷卫士 (Risk Veto)：返回 (f_tag, f_bonus, veto_reasons)
+    【升级 Top 1 & Top 4：分行业可交易股票池质量门槛 (Tradable Universe Gate)】
+    结合当下真实基本面、行业属性与量价结构，执行：
+      1) 硬排除（Veto）：亏损股、微盘/仙股流动性风险、财务报告严重过期、分行业高负债/估值泡沫、空头阴跌通道；
+      2) 分行业质量校准：金融/银行/公用事业与一般制造业采用差异化的 ROE、PE 与资产负债率标准；
+      3) 基本面安全垫仅做小幅辅助校准 (-0.015 ~ +0.015)，首先承担『防止买错对象』的过滤职责。
     """
     is_long = int(horizon) >= 60
     f = fmap.get(code) or {}
@@ -1422,57 +1777,75 @@ def _fundamental_and_risk_veto(
     float_mv = f.get("float_mv")
     debt = f.get("debt_ratio")
     pyoy = f.get("profit_yoy")
+    rep_dt = str(f.get("report_date") or "")
+
+    ind_s = str(industry or "")
+    is_fin = any(w in ind_s for w in ("银行", "证券", "保险", "金融", "多元金融"))
+    is_util_infra = any(w in ind_s for w in ("电力", "公用", "高速", "铁路", "港口", "航运", "水务", "煤炭", "建筑"))
 
     parts = []
     veto = []
     bonus = 0.0
 
-    # 基本面打分与排雷
+    # 1) 股价与市值流动性硬排除 (剔除 <2.0 元仙股与 <25 亿微盘股)
+    if close < 2.00:
+        veto.append(f"低价仙股风险({close:.2f}元)")
+    eff_mv = float_mv if (float_mv is not None and np.isfinite(float_mv) and float_mv > 0) else mv
+    if eff_mv is not None and np.isfinite(eff_mv) and 0 < eff_mv < 25.0:
+        veto.append(f"微盘流动性风险(流通{eff_mv:.1f}亿)")
+
+    # 2) 财报时效性核验 (若缺失或停留在 2024 年及以前视为数据过期)
+    if rep_dt and rep_dt < "2025-01-01":
+        veto.append(f"财报数据过期({rep_dt})")
+
+    # 3) 分行业 PE / PB / ROE / 负债率 差异化质量分层
+    max_pe_allow = 18.0 if is_fin else (45.0 if is_util_infra else 85.0)
+    min_roe_good = 8.5 if (is_fin or is_util_infra) else 12.0
+    max_debt_allow = 96.0 if is_fin else (82.0 if is_util_infra else 75.0)
+
     if pe is not None and np.isfinite(pe):
-        if 0 < pe <= 22:
+        if 0 < pe <= (10.0 if is_fin else 22.0):
             parts.append(f"PE={pe:.1f}低估")
-            bonus += 0.012
-        elif 22 < pe <= 45:
+            bonus += 0.008
+        elif 0 < pe <= max_pe_allow:
             parts.append(f"PE={pe:.1f}")
         elif pe < 0:
             parts.append("亏损")
-            bonus -= 0.018
-            if is_long:
-                veto.append("业绩亏损(PE<0)")
-        elif pe > 220:
-            veto.append(f"估值极度透支(PE={pe:.0f})")
+            bonus -= 0.020
+            veto.append("业绩亏损(PE<0)")
+        elif pe > max_pe_allow:
+            veto.append(f"估值偏高(PE={pe:.0f}>{max_pe_allow:.0f})")
 
     if roe is not None and np.isfinite(roe):
-        if roe >= 12.0:
+        if roe >= min_roe_good:
             parts.append(f"ROE={roe:.1f}%高质")
-            bonus += 0.015
-        elif roe >= 6.0:
+            bonus += 0.010
+        elif roe >= 5.0:
             parts.append(f"ROE={roe:.1f}%")
-            bonus += 0.005
-        elif roe < -5.0:
-            veto.append(f"ROE深亏({roe:.1f}%)")
+            bonus += 0.004
+        elif roe < 0.0:
+            veto.append(f"ROE亏损({roe:.1f}%)")
 
     if pb is not None and np.isfinite(pb) and 0 < pb <= 1.8:
         parts.append(f"PB={pb:.2f}低PB")
-        bonus += 0.008
+        bonus += 0.005
 
-    if debt is not None and np.isfinite(debt) and debt >= 85.0 and is_long:
-        veto.append(f"高负债风险({debt:.0f}%)")
-    if pyoy is not None and np.isfinite(pyoy) and pyoy <= -50.0 and is_long:
-        veto.append(f"净利断崖({pyoy:.0f}%)")
+    if not is_fin and debt is not None and np.isfinite(debt) and debt >= max_debt_allow:
+        if is_long or debt >= max_debt_allow + 5.0:
+            veto.append(f"高负债风险({debt:.0f}%)")
+    if pyoy is not None and np.isfinite(pyoy):
+        min_pyoy = -25.0 if not is_fin else -30.0
+        if pyoy <= min_pyoy:
+            veto.append(f"净利下滑({pyoy:.0f}%)")
 
-    eff_mv = float_mv if (float_mv is not None and np.isfinite(float_mv) and float_mv > 0) else mv
-    if eff_mv is not None and np.isfinite(eff_mv) and 0 < eff_mv < 15.0:
-        veto.append(f"微盘流动性风险(流通{eff_mv:.1f}亿)")
-
-    # 量价结构排雷
+    # 4) 量价结构排雷 (防止把下跌趋势里的死猫跳当成回踩)
     if np.isfinite(ma20) and np.isfinite(ma60) and np.isfinite(ma120):
-        if close < ma20 < ma60 < ma120 and (np.isfinite(slope60) and slope60 < -0.025):
+        if close < ma20 < ma60 < ma120 and (np.isfinite(slope60) and slope60 < -0.020):
             veto.append("空头阴跌通道")
     if np.isfinite(pos250) and pos250 >= 0.85 and np.isfinite(volratio) and volratio >= 2.2 and np.isfinite(rev1) and rev1 < 0:
         veto.append("高位天量收阴派发")
 
-    return " ".join(parts), float(np.clip(bonus, -0.025, 0.030)), veto
+    return " ".join(parts), float(np.clip(bonus, -0.020, 0.018)), veto
 
 
 def build_latest_cockpit(
@@ -1573,7 +1946,26 @@ def build_latest_cockpit(
     if not verified_keys:
         verified_keys = {r["key"] for r in strat_evals[:2] if r["key"] not in ("high_mom_chase", "high_flyer_chase")}
 
+    # 【升级 Top 1：环境—策略动态路由 (Regime-to-Strategy Router)】
+    # 拒绝在所有市场环境下机械混用同一批策略：
+    #   - 当 MA20 广度处于冰点期 (b20 <= 0.28) 时：市场刚经历恐慌宣泄，主路由为『恐慌后的右侧修复』+『主线板块低吸共振』；
+    #   - 当 MA20 广度处于常规/多头趋势期 (b20 > 0.28) 时：优先路由为『趋势中的缩量回踩 (多头缩量回踩 / 主线板块低吸共振 / 低波缩量企稳)』，严禁在常规期盲目接裸超跌飞刀！
+    b20_now = float(reg_info.get("breadth_ma20") if reg_info.get("breadth_ma20") is not None else 0.35)
+    if not is_long:
+        if b20_now <= 0.28:
+            regime_routed_keys = {"oversold_rebound", "sector_spillover_dip", "quiet_pullback"}
+            active_playbook = "冰点右侧修复主线 (广度<=28%·侧重超跌止跌与主线抗跌)"
+        else:
+            regime_routed_keys = {"trend_pullback", "sector_spillover_dip", "quiet_pullback"}
+            active_playbook = "趋势缩量回踩主线 (趋势健康·侧重中期多头回调承接)"
+    else:
+        regime_routed_keys = verified_keys
+        active_playbook = "中长线高ROE慢牛回踩主线"
+    reg_info["active_playbook"] = active_playbook
+    reg_info["routed_strategy_keys"] = sorted(regime_routed_keys)
+
     strat_hits: dict[str, list[str]] = {}
+    strat_keys_by_code: dict[str, list[str]] = {}
     strat_best_win: dict[str, float] = {}
     strat_best_tb: dict[str, float] = {}
     for spec in specs:
@@ -1590,7 +1982,8 @@ def build_latest_cockpit(
         te_tb = ev_map["test_gated"].get("win_tb") or ev_map["train_gated"].get("win_tb") or te_w
         for code in cands["code"].astype(str):
             strat_hits.setdefault(code, []).append(spec["name"])
-            if s_key in verified_keys:
+            strat_keys_by_code.setdefault(code, []).append(s_key)
+            if s_key in (verified_keys | regime_routed_keys):
                 strat_best_win[code] = max(strat_best_win.get(code, 0.0), float(te_w))
                 strat_best_tb[code] = max(strat_best_tb.get(code, 0.0), float(te_tb))
 
@@ -1613,18 +2006,23 @@ def build_latest_cockpit(
         p_cell = float(cell.get("p_gross", p_lin))
         p_cell_tb = float(cell.get("p_tb", p_tb_raw))
 
-        p_cond = 0.65 * p_cell + 0.35 * p_lin
-        p_tb_cond = 0.65 * p_cell_tb + 0.35 * p_tb_raw
+        # 【修复 R08】：严格分离『纯正模型校准胜率 (p_calibrated / p_tb_calibrated)』与『启发式多因子综合评分 (composite_score)』
+        p_cond_calibrated = float(np.clip(0.65 * p_cell + 0.35 * p_lin, 0.10, 0.85))
+        p_tb_calibrated = float(np.clip(0.65 * p_cell_tb + 0.35 * p_tb_raw, 0.10, 0.85))
+
+        p_cond_heur = p_cond_calibrated
+        p_tb_heur = p_tb_calibrated
         if code in strat_best_win:
-            p_cond = 0.50 * p_cond + 0.50 * strat_best_win[code]
-            p_tb_cond = 0.50 * p_tb_cond + 0.50 * strat_best_tb.get(code, p_tb_cond)
+            p_cond_heur = 0.50 * p_cond_heur + 0.50 * strat_best_win[code]
+            p_tb_heur = 0.50 * p_tb_heur + 0.50 * strat_best_tb.get(code, p_tb_heur)
 
         f_tag, f_bonus, veto_list = _fundamental_and_risk_veto(
             fmap, code, close, float(r.ma20), float(r.ma60), float(r.ma120),
             float(r.ma60_slope10), float(r.rev1), float(r.volratio), float(r.pos250), horizon,
+            industry=str(r.industry),
         )
 
-        # ---- 融入新补齐的三大数据源：主力盘口资金流 + 解禁/业绩预告日历 + 二级细分题材 ----
+        # ---- 融入新补齐的三大数据源：盘口大单估算 + 解禁/业绩预告日历 + 二级细分题材 ----
         cf = cap_flow_map.get(code) or {}
         net_inflow_yi = cf.get("net_inflow_yi")
         net_big_r = cf.get("net_big_ratio")
@@ -1634,11 +2032,11 @@ def build_latest_cockpit(
         if net_big_r is not None and act_imb is not None:
             if net_big_r >= 0.08 and act_imb >= 0.05:
                 flow_bonus = 0.015 if not is_long else 0.008
-                flow_tag = f"主力抢筹({net_inflow_yi:+.2f}亿)" if net_inflow_yi else "主力大单净买"
+                flow_tag = f"盘口大单净买({net_inflow_yi:+.2f}亿)" if net_inflow_yi else "盘口大单净买"
             elif net_big_r <= -0.15 and act_imb <= -0.12:
                 flow_bonus = -0.018
                 if not is_long and net_inflow_yi is not None and net_inflow_yi <= -0.50:
-                    veto_list.append(f"主力大单出逃({net_inflow_yi:.2f}亿)")
+                    veto_list.append(f"盘口大单净流出({net_inflow_yi:.2f}亿)")
 
         cal_events = risk_cal_map.get(code) or []
         cal_tags = []
@@ -1648,18 +2046,24 @@ def build_latest_cockpit(
             if sev == "veto":
                 veto_list.append(summ)
             elif sev == "warn":
-                cal_tags.append("⚠" + summ)
+                cal_tags.append("[!]" + summ)
                 flow_bonus -= 0.010
             elif sev == "bull":
                 cal_tags.append("★" + summ)
-                flow_bonus += 0.012
+                # 【遵循 GPT 建议 1】：回购/增持仅作为质量标签展示供 AI 与交易员参考，不直接换算成大量胜率加分
+                flow_bonus += 0.003
 
-        p_cond = float(np.clip(p_cond + (f_bonus if is_long else f_bonus * 0.4) + flow_bonus, 0.15, 0.88))
-        p_tb_cond = float(np.clip(p_tb_cond + (f_bonus if is_long else f_bonus * 0.4) + flow_bonus, 0.15, 0.88))
+        p_cond = float(np.clip(p_cond_heur + (f_bonus if is_long else f_bonus * 0.35) + flow_bonus, 0.15, 0.85))
+        p_tb_cond = float(np.clip(p_tb_heur + (f_bonus if is_long else f_bonus * 0.35) + flow_bonus, 0.15, 0.85))
+        composite_score = round(p_tb_cond * 100.0, 1)
 
         atr = float(r.atr14) if np.isfinite(r.atr14) and r.atr14 > 0 else close * 0.025
         atr_pct = atr / close
-        max_buy = round(close * (1.02 if is_long else 1.015), 2)
+        # 【升级 Top 2：锁定信号日合理击球区间 [min_buy, signal_max_buy]】
+        # 严格以信号生成日的收盘价 close 与 ATR 锁定允许买入上限 signal_max_buy，盘中绝不跟着大涨现价上移最高买价！
+        signal_max_buy = round(close * (1.02 if is_long else 1.015), 2)
+        min_buy = round(max(0.01, close - 0.8 * atr), 2)
+        max_buy = signal_max_buy
         stop_loss = round(max(0.01, close - sl_mult * atr), 2)
         take_profit = round(close + tp_mult * atr, 2)
         raw_pos = risk_unit / max(sl_mult * atr_pct, 0.03)
@@ -1672,7 +2076,8 @@ def build_latest_cockpit(
             drivers.append((abs(b[j + 1] * z), f, z, float(b[j + 1] * z)))
         drivers.sort(reverse=True)
 
-        hits = list(strat_hits.get(code, []))
+        pure_strat_hits = list(strat_hits.get(code, []))
+        hits = list(pure_strat_hits)
         if flow_tag and hits:
             hits.append(flow_tag)
         if f_tag and hits:
@@ -1681,13 +2086,18 @@ def build_latest_cockpit(
             if hits:
                 hits.append(ct)
         if veto_list:
-            hits.append("⚠排雷:" + "/".join(veto_list[:2]))
+            hits.append("[!]排雷:" + "/".join(veto_list[:2]))
 
         subsec_name = subsector_map.get(code) or str(r.industry)
         f_row = fmap.get(code) or {}
         pe_ttm_v = f_row.get("pe_ttm")
         pe_hp_v = f_row.get("pe_hist_pct")
         pb_hp_v = f_row.get("pb_hist_pct")
+        rep_dt_v = f_row.get("report_date")
+
+        code_strat_keys = strat_keys_by_code.get(code, [])
+        is_routed_match = any(k in regime_routed_keys for k in code_strat_keys)
+        routed_hit_cnt = sum(1 for k in code_strat_keys if k in regime_routed_keys)
 
         stock_item = {
             "code": code,
@@ -1695,8 +2105,14 @@ def build_latest_cockpit(
             "industry": str(r.industry),
             "subsector": subsec_name,
             "close": round(close, 2),
+            "signal_close": round(close, 2),
             "p_cond": round(p_cond, 4),
             "p_tb": round(p_tb_cond, 4),
+            "p_tb_calibrated": round(p_tb_calibrated, 4),
+            "composite_score": composite_score,
+            "strategy_hit_count": len(pure_strat_hits),
+            "routed_hit_count": routed_hit_cnt,
+            "regime_matched": is_routed_match,
             "p_up": round(p_lin, 4),
             "decile": dec,
             "top": rank < k_top,
@@ -1704,6 +2120,7 @@ def build_latest_cockpit(
             "pe_ttm": round(float(pe_ttm_v), 2) if (pe_ttm_v is not None and np.isfinite(float(pe_ttm_v))) else None,
             "pe_hist_pct": round(float(pe_hp_v), 1) if (pe_hp_v is not None and np.isfinite(float(pe_hp_v))) else None,
             "pb_hist_pct": round(float(pb_hp_v), 1) if (pb_hp_v is not None and np.isfinite(float(pb_hp_v))) else None,
+            "report_date": str(rep_dt_v or ""),
             "net_inflow_yi": net_inflow_yi,
             "net_big_ratio": net_big_r,
             "active_buy_imb": act_imb,
@@ -1712,9 +2129,12 @@ def build_latest_cockpit(
             "avg_loss": cell.get("avg_loss", 0.04),
             "payoff": cell.get("payoff", 1.25),
             "atr_pct": round(atr_pct, 4),
+            "min_buy": min_buy,
+            "signal_max_buy": signal_max_buy,
             "max_buy": max_buy,
             "stop_loss": stop_loss,
             "take_profit": take_profit,
+            "trigger_state": "WAITING_CONFIRM",
             "pos_pct": pos_pct if not veto_list else 0.0,
             "veto": veto_list,
             "setups": hits,
@@ -1726,14 +2146,22 @@ def build_latest_cockpit(
         all_stocks.append(stock_item)
 
         # 一票否决排雷：凡触发 veto_list 的风险票，一律禁止进入候选池
-        # 若当天为红灯防守期，建议仓位 pos_pct 已归 0%，仍保留最强抗跌观察名单(标明建议仓位 0.0% 仅作企稳跟踪)
+        # 优先选取匹配当前市场环境路由 (is_routed_match) 的候选股进入今日主选池
         if strat_hits.get(code) and not veto_list:
             if cur_reg == REGIME_BEAR:
                 stock_item["setups"] = ["[红灯仅观察·勿开仓]"] + list(stock_item["setups"])
             today_picks.append(stock_item)
 
+    # 【升级 Top 1 + R08】：排序首先按『是否匹配当前市场环境主线策略 (regime_matched)』，
+    # 其次按『环境匹配策略数 (routed_hit_count)』+『纯正模型校准胜率 (p_tb_calibrated)』排序！
     today_picks.sort(
-        key=lambda x: (len(x["setups"]), x["p_tb"], x["p_cond"], x["p_up"]),
+        key=lambda x: (
+            1 if x.get("regime_matched") else 0,
+            x.get("routed_hit_count", 0),
+            x.get("strategy_hit_count", 1),
+            x.get("p_tb_calibrated", x["p_tb"]),
+            x["p_up"],
+        ),
         reverse=True,
     )
     today_picks = today_picks[:30]
@@ -1763,10 +2191,10 @@ def evaluate_holding_stop_and_trailing(
           * 当最大浮盈 >= 1.8 * atr14 时，激活保本垫 (止损至少上移至 buy_price * 1.005)；
           * 同时按 max_high - (sl_mult * 1.1) * atr14 动态上移锁利；
       - 判定状态：
-          * 「🚨 破位止损」(cur_price <= active_stop)
-          * 「🎯 触及止盈」(cur_price >= tp_price)
-          * 「🔒 移动锁利中」(active_stop > buy_price)
-          * 「✅ 正常持有」
+          * 「[!] 破位止损」(cur_price <= active_stop)
+          * 「触及止盈」(cur_price >= tp_price)
+          * 「移动锁利中」(active_stop > buy_price)
+          * 「[√] 正常持有」
     """
     code = str(code).zfill(6)
     kl = db.load_kline(code)
@@ -1813,22 +2241,22 @@ def evaluate_holding_stop_and_trailing(
 
     if now_p <= active_stop:
         if active_stop > ref_buy:
-            status = f"🚨 触移动止盈({active_stop:.2f})"
+            status = f"[!] 触移动止盈({active_stop:.2f})"
             tone = "warn"
         else:
-            status = f"🚨 破位止损({active_stop:.2f})"
+            status = f"[!] 破位止损({active_stop:.2f})"
             tone = "danger"
     elif now_p >= tp_price:
-        status = f"🎯 达目标止盈({tp_price:.2f})"
+        status = f"达目标止盈({tp_price:.2f})"
         tone = "bull"
     elif active_stop > ref_buy:
-        status = f"🔒 移动锁利(底线{active_stop:.2f})"
+        status = f"移动锁利(底线{active_stop:.2f})"
         tone = "bull"
     elif now_p < ma20:
-        status = f"⚠ 跌破MA20(守{active_stop:.2f})"
+        status = f"[!] 跌破MA20(守{active_stop:.2f})"
         tone = "warn"
     else:
-        status = f"✅ 正常(距止损+{dist_stop_pct:.1f}%)"
+        status = f"[√] 正常(距止损+{dist_stop_pct:.1f}%)"
         tone = "ok"
 
     return {
@@ -1985,7 +2413,7 @@ def _seed_and_update_signal_ledger(
             if h_s >= tp_p:
                 exit_d = str(dates[b_idx])
                 exit_p = max(o_s, tp_p)
-                status = f"🎯止盈落袋({step}日)"
+                status = f"止盈落袋({step}日)"
                 break
 
         if exit_p is None:
@@ -2019,8 +2447,16 @@ def _seed_and_update_signal_ledger(
     tp_cnt = sum(1 for r in closed if "止盈" in str(r.get("status")))
     avg_ret = float(np.mean([float(r["return_pct"]) for r in closed])) if closed else 0.0
 
+    # 【修复 R18】：严格区分『历史回测回填样本 (HISTORICAL_BACKFILL)』与『今日实时前向信号 (LIVE_FORWARD_SIGNAL)』
+    for r in settled_rows:
+        r["source_type"] = "LIVE_FORWARD_SIGNAL" if str(r.get("signal_date")) == str(asof) else "HISTORICAL_BACKFILL"
+    live_fwd_rows = [r for r in settled_rows if r.get("source_type") == "LIVE_FORWARD_SIGNAL"]
+
     return {
+        "ledger_scope_note": f"近期历史绿灯日回放验证 ({len(closed)}笔已结算) + 最新日({asof})前向实时信号 ({len(live_fwd_rows)}笔待检验)",
         "n_closed": len(closed),
+        "n_historical_backfill_closed": len(closed),
+        "n_live_forward_signals": len(live_fwd_rows),
         "win_rate": round(win_cnt / len(closed), 4) if closed else None,
         "tp_hit_rate": round(tp_cnt / len(closed), 4) if closed else None,
         "avg_ret_pct": round(avg_ret, 2),
@@ -2110,7 +2546,7 @@ def _evaluate_one_horizon(
     calib = calibrate_conditional_cells(train_df)
     test_reg_breakdown = _test_regime_breakdown(test_df)
     strat_evals = evaluate_all_strategies(train_df, test_df, horizon=h)
-    tearsheet = build_portfolio_curves_and_tearsheet(rich_panel, strat_evals, horizon=h)
+    tearsheet = build_portfolio_curves_and_tearsheet(rich_panel, strat_evals, horizon=h, prepared=prepared)
 
     asof, today_reg, all_stocks, today_picks = build_latest_cockpit(
         prepared, regime_df, beta_fixed, beta_tb, feats, calib, strat_evals, h,

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "ashare-quant-trader": {
+      "command": "G:\\stock\\venv\\Scripts\\python.exe",
+      "args": [
+        "-u",
+        "G:\\stock\\mcp_quant_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONPATH": "G:\\stock"
+      }
+    }
+  }
+}

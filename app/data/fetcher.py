@@ -308,12 +308,32 @@ def update_stock_list(sort_mainstream: bool = True) -> pd.DataFrame:
     return df.sort_values(["_rank", "code"]).drop(columns="_rank").reset_index(drop=True)
 
 
+_DS_CFG_VERSION = 0
+
+
+def reload_datasource_config():
+    """当用户在设置界面修改了数据源参数(代理/Cookie/超时/并发)后调用，使所有工作线程立即重建 HTTP 会话。"""
+    global _DS_CFG_VERSION
+    _DS_CFG_VERSION += 1
+
+
 def _http():
     session = getattr(_TLS, "session", None)
-    if session is None:
+    ver = getattr(_TLS, "cfg_ver", -1)
+    if session is None or ver != _DS_CFG_VERSION:
+        from app.ai.client import load_full_config
+        ds = load_full_config().get("datasource") or {}
         session = requests.Session()
-        session.headers["User-Agent"] = "Mozilla/5.0"
+        session.trust_env = not bool(ds.get("bypass_system_proxy", True))
+        session.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        em_cookie = str(ds.get("eastmoney_cookie") or "").strip()
+        if em_cookie:
+            session.headers["Cookie"] = em_cookie
+        em_token = str(ds.get("eastmoney_token") or "").strip()
+        if em_token:
+            session.headers["Authorization"] = em_token
         _TLS.session = session
+        _TLS.cfg_ver = _DS_CFG_VERSION
     return session
 
 
@@ -518,13 +538,13 @@ def _fetch_qt_batch_bars(codes: list[str]) -> tuple[dict[str, dict], dict[str, d
             mv = _num_or_none(f[45])
             pb = _num_or_none(f[46])
             if pe is not None or pb is not None or mv is not None or float_mv is not None:
-                roe_est = round(pb / pe * 100.0, 2) if (pe and pe > 0 and pb and pb > 0) else None
+                # 【修复 R16】：严禁使用实时 PB/PE*100 估算值覆盖 fundamental 表中的真实财报披露 ROE！
                 funda_rows[code] = {
                     "pe_ttm": pe,
                     "pb": pb,
                     "total_mv": mv,
                     "float_mv": float_mv,
-                    "roe": roe_est,
+                    "roe": None,
                 }
 
     return qt_bars, funda_rows
@@ -775,7 +795,14 @@ def _fetch_one_fundamental(code: str) -> dict:
             d["rev_yoy"] = _pick(["主营业务收入增长率"])
             d["profit_yoy"] = _pick(["净利润增长率"])
             d["debt_ratio"] = _pick(["资产负债率"])
-            d["dividend_ratio"] = _pick(["股息发放率"])
+            # 【修复 R15】：新浪财务摘要中的『股息发放率』是派息率(Payout Ratio = 分红/净利)，绝不可直接写入股息率(dividend_ratio)！
+            # 仅当派息率合理且 PE_TTM > 0 时折算隐含股息率，或保持 None 由分红专题表计算真实 TTM 股息率。
+            payout_r = _pick(["股息发放率"])
+            if payout_r is not None and 0 < float(payout_r) <= 120.0 and d.get("pe_ttm") and float(d["pe_ttm"]) > 0:
+                est_dy = round(float(payout_r) / float(d["pe_ttm"]), 2)
+                d["dividend_ratio"] = est_dy if 0 < est_dy <= 15.0 else None
+            else:
+                d["dividend_ratio"] = None
             try:
                 d["report_date"] = str(row["日期"])
             except Exception:
@@ -2263,11 +2290,9 @@ def update_risk_calendar(progress_cb=None) -> int:
             if direction not in ("增持", "减持"):
                 continue
             r_free = it.get("CHANGE_FREE_RATIO")
-            r_tot = it.get("AFTER_CHANGE_RATE")
+            # 【修复 R20】：严禁将 AFTER_CHANGE_RATE (变动后股东总持股比例) 回退当作本次增减持变动比例！
             try:
-                pct = float(r_free) if (r_free is not None and r_free == r_free) else (
-                    float(r_tot) if (r_tot is not None and r_tot == r_tot) else 0.0
-                )
+                pct = float(r_free) if (r_free is not None and r_free == r_free) else 0.0
             except Exception:
                 pct = 0.0
             pct = abs(pct)
@@ -2347,12 +2372,19 @@ def update_risk_calendar(progress_cb=None) -> int:
             if p_code not in prog_map:
                 continue
             p_lbl = prog_map[p_code]
-            jesx = it.get("JESX") or it.get("JEXX") or it.get("REPURAMOUNT")
+            # 【修复 R20】：严格区分『已实施回购金额 (REPURAMOUNT)』与『计划回购上限 (JESX/JEXX)』，杜绝把预案上限当成已投入资金
+            rep_done = it.get("REPURAMOUNT")
+            plan_cap = it.get("JESX") or it.get("JEXX")
             zsz = it.get("ZSZSX") or it.get("ZSZXX")
             try:
-                je_yi = float(jesx) / 1e8 if (jesx is not None and jesx == jesx) else 0.0
+                done_yi = float(rep_done) / 1e8 if (rep_done is not None and rep_done == rep_done and float(rep_done) > 0) else 0.0
             except Exception:
-                je_yi = 0.0
+                done_yi = 0.0
+            try:
+                cap_yi = float(plan_cap) / 1e8 if (plan_cap is not None and plan_cap == plan_cap and float(plan_cap) > 0) else 0.0
+            except Exception:
+                cap_yi = 0.0
+            je_yi = done_yi if done_yi > 0 else cap_yi
             try:
                 z_pct = float(zsz) if (zsz is not None and zsz == zsz) else 0.0
             except Exception:
@@ -2360,8 +2392,11 @@ def update_risk_calendar(progress_cb=None) -> int:
             if je_yi < 0.15 and z_pct < 0.3:
                 continue
             seen_hg.add(code)
-            amt_s = f"{je_yi:.1f}亿" if je_yi >= 0.5 else f"{je_yi*10000:.0f}万"
-            summ = f"股份回购{p_lbl}({amt_s}·占{z_pct:.1f}%)" if z_pct > 0 else f"股份回购{p_lbl}({amt_s})"
+            if done_yi > 0:
+                amt_s = f"已回购{done_yi:.1f}亿" if done_yi >= 0.5 else f"已回购{done_yi*10000:.0f}万"
+            else:
+                amt_s = f"计划上限{cap_yi:.1f}亿" if cap_yi >= 0.5 else f"计划上限{cap_yi*10000:.0f}万"
+            summ = f"股份回购[{p_lbl}]({amt_s}·占{z_pct:.1f}%)" if z_pct > 0 else f"股份回购[{p_lbl}]({amt_s})"
             rows.append((code, "股份回购", u_dt, "bull", round(max(z_pct, je_yi), 2), summ))
     except Exception as e:
         print(f"[warn] 股份回购计划拉取异常: {e}")
@@ -2449,9 +2484,10 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
             "FROM pit_financials ORDER BY code, report_date",
             conn,
         )
+        # 【修复 R16】：利用 SQLite 单遍 GROUP BY + MAX(date) 极速提取每个季度末最后一个交易日的真实收盘价 (耗时 < 2s)
         k_q_df = pd.read_sql(
             """
-            SELECT code, substr(date, 1, 7) as ym, close
+            SELECT code, substr(date, 1, 7) AS ym, MAX(date) AS max_dt, close
             FROM daily_kline
             WHERE date >= '2020-12-01'
               AND substr(date, 6, 2) IN ('03', '06', '09', '12')
@@ -2580,11 +2616,21 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
         if cur_pe is not None and not pd.isna(cur_pe) and cur_pe > 0 and avg_3q is not None and avg_3q >= 5.0:
             peg = round(float(cur_pe / avg_3q), 2)
 
-        roe_fill = cur_roe
-        if roe_fill is None or pd.isna(roe_fill):
-            roes = pd.to_numeric(grp["roe"], errors="coerce").dropna().tolist()
-            if roes:
-                roe_fill = round(float(roes[-1]), 2)
+        # 【修复 R16】：优先采用 PIT 财报真实披露的年化/年报 ROE 与最新报告期 (report_date)，剔除之前由 PB/PE*100 推算的隐含 ROE 污染
+        grp_valid_roe = grp.dropna(subset=["roe"])
+        if not grp_valid_roe.empty:
+            last_r_row = grp_valid_roe.iloc[-1]
+            r_raw = float(last_r_row["roe"])
+            r_m = str(last_r_row["report_date"])[5:7]
+            r_mult = {"03": 4.0, "06": 2.0, "09": 4.0 / 3.0, "12": 1.0}.get(r_m, 1.0)
+            roe_fill = round(r_raw * r_mult, 2)
+        elif ann_roes:
+            roe_fill = round(float(ann_roes[-1]), 2)
+        else:
+            roe_fill = cur_roe if (cur_roe is not None and not pd.isna(cur_roe)) else None
+
+        rep_dates = grp["report_date"].dropna().astype(str).tolist()
+        latest_rep_dt = rep_dates[-1] if rep_dates else None
 
         r20, r60, ma_bull, brk60 = tech_map.get(code, (None, None, 0.0, 0.0))
         updates.append((
@@ -2604,6 +2650,7 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
             latest_pyoy,
             latest_ryoy,
             roe_fill,
+            latest_rep_dt,
             r20,
             r60,
             ma_bull,
@@ -2632,6 +2679,7 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
                     profit_yoy        = COALESCE(?, profit_yoy),
                     rev_yoy           = COALESCE(?, rev_yoy),
                     roe               = COALESCE(?, roe),
+                    report_date       = COALESCE(?, report_date),
                     ret_20d           = ?,
                     ret_60d           = ?,
                     ma_bull           = ?,

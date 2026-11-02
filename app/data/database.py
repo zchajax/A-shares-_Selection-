@@ -420,6 +420,183 @@ def init_db():
             )
             """
         )
+        # 8) 全真模拟交易系统持久化表 (账户资金 / 持仓T+1管理 / 限价委托挂单 / 成交明细与K线B-S点)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_account (
+                id            INTEGER PRIMARY KEY,
+                init_capital  REAL,
+                cash          REAL,
+                frozen_cash   REAL,
+                realized_pnl  REAL,
+                total_fee     REAL,
+                auto_sl_tp    INTEGER DEFAULT 1,
+                updated_at    TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_positions (
+                code             TEXT PRIMARY KEY,
+                name             TEXT,
+                asset_type       TEXT,
+                total_qty        INTEGER,
+                avail_qty        INTEGER,
+                locked_today_qty INTEGER,
+                locked_date      TEXT,
+                sell_frozen_qty  INTEGER,
+                avg_cost         REAL,
+                last_price       REAL,
+                stop_loss        REAL,
+                take_profit      REAL,
+                high_since_buy   REAL,
+                entry_date       TEXT,
+                note             TEXT,
+                updated_at       TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_orders (
+                order_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+                code        TEXT,
+                name        TEXT,
+                asset_type  TEXT,
+                direction   TEXT,
+                order_type  TEXT,
+                order_price REAL,
+                order_qty   INTEGER,
+                filled_price REAL,
+                filled_qty  INTEGER,
+                fee         REAL,
+                status      TEXT,
+                stop_loss   REAL,
+                take_profit REAL,
+                reason      TEXT,
+                order_time  TEXT,
+                fill_time   TEXT,
+                trade_date  TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_trades (
+                trade_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id     INTEGER,
+                code         TEXT,
+                name         TEXT,
+                asset_type   TEXT,
+                direction    TEXT,
+                price        REAL,
+                qty          INTEGER,
+                amount       REAL,
+                fee          REAL,
+                realized_pnl REAL,
+                trade_date   TEXT,
+                trade_time   TEXT,
+                reason       TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_cond_rules (
+                rule_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                code          TEXT,
+                name          TEXT,
+                direction     TEXT,
+                cond_type     TEXT,
+                trigger_val   REAL,
+                order_qty     INTEGER,
+                stop_loss     REAL,
+                take_profit   REAL,
+                status        TEXT,
+                reason        TEXT,
+                created_at    TEXT,
+                triggered_at  TEXT
+            )
+            """
+        )
+        # 9) AI 全自动波段值守系统持久化表 (Autopilot 状态配置 + 全天五阶段执行日志)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS autopilot_state (
+                id                   INTEGER PRIMARY KEY,
+                enabled              INTEGER DEFAULT 0,
+                horizon              INTEGER DEFAULT 10,
+                max_total_pos_pct    REAL DEFAULT 40.0,
+                per_stock_pct        REAL DEFAULT 10.0,
+                max_daily_buys       INTEGER DEFAULT 2,
+                daily_loss_limit_pct REAL DEFAULT 1.5,
+                auto_bond_sweep      INTEGER DEFAULT 1,
+                bond_etf_code        TEXT DEFAULT '511110',
+                stock_query          TEXT DEFAULT '',
+                last_run_date        TEXT DEFAULT '',
+                done_premarket       INTEGER DEFAULT 0,
+                done_tail_buy        INTEGER DEFAULT 0,
+                done_cash_sweep      INTEGER DEFAULT 0,
+                done_close_review    INTEGER DEFAULT 0,
+                daily_buys_count     INTEGER DEFAULT 0,
+                ai_tokens_today      INTEGER DEFAULT 0,
+                current_stage        TEXT DEFAULT '待命 (IDLE)',
+                updated_at           TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS autopilot_logs (
+                log_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+                log_time   TEXT,
+                stage      TEXT,
+                tone       TEXT,
+                summary    TEXT,
+                ai_tokens  INTEGER DEFAULT 0
+            )
+            """
+        )
+        # 10) 模拟账户每日净值曲线表 (对比沪深300与股债基准) 与 前向 A/B 四组归因对照沙箱表 (GPT 第8章)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_nav_history (
+                date           TEXT PRIMARY KEY,
+                total_asset    REAL,
+                cash           REAL,
+                stock_mv       REAL,
+                bond_mv        REAL,
+                daily_ret_pct  REAL,
+                cum_nav        REAL,
+                hs300_close    REAL,
+                hs300_nav      REAL,
+                bond_bench_nav REAL,
+                regime         TEXT,
+                updated_at     TEXT
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS forward_ab_ledger (
+                signal_date     TEXT,
+                horizon         INTEGER,
+                group_id        TEXT,
+                group_name      TEXT,
+                code            TEXT,
+                name            TEXT,
+                entry_ref_price REAL,
+                cur_price       REAL,
+                ret_pct         REAL,
+                days_held       INTEGER,
+                status          TEXT,
+                note            TEXT,
+                updated_at      TEXT,
+                PRIMARY KEY (signal_date, horizon, group_id, code)
+            )
+            """
+        )
 
 
 def save_market_breadth(date: str, row: dict):
@@ -936,6 +1113,7 @@ def load_fundamental_map() -> dict:
             "profit_yoy": getattr(r, "profit_yoy", None),
             "debt_ratio": getattr(r, "debt_ratio", None),
             "dividend_ratio": getattr(r, "dividend_ratio", None),
+            "report_date": getattr(r, "report_date", None),
             "pe_hist_pct": getattr(r, "pe_hist_pct", None),
             "pb_hist_pct": getattr(r, "pb_hist_pct", None),
             "pe_ind_pct": getattr(r, "pe_ind_pct", None),

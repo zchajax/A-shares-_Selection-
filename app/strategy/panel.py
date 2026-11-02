@@ -207,7 +207,8 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
     window_break = n_break > 0
 
     entry_open = open_[entry]
-    exit_open = open_[exit_]
+    exit_open = open_[exit_].copy()
+    real_exit_idx = exit_.copy()
     entry_prev = close[i]
     exit_prev = close[i + horizon]
     entry_vol = vol[entry]
@@ -225,12 +226,38 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
     )
     block[bad] = "missing"
     block[(block == "ok") & window_break] = "break"
+    # 入场受阻（停牌或开盘涨停买不进）：资金仍为现金，不产生持仓
     block[(block == "ok") & (entry_vol <= 0)] = "suspend"
     up = (block == "ok") & np.isfinite(gap_e) & (gap_e >= lim - proto.LIMIT_EPS)
     block[up] = "limit_up"
-    block[(block == "ok") & (exit_vol <= 0)] = "suspend"
-    down = (block == "ok") & np.isfinite(gap_x) & (gap_x <= -(lim - proto.LIMIT_EPS))
-    block[down] = "limit_down"
+
+    # 【修复 R03】：对于已经成功买入 (block == 'ok') 但到期日遇到跌停或停牌卖不出的持仓，
+    # 严禁将其置为 NaN 从回测样本中删掉（避免抹除连续跌停尾部亏损）！
+    # 而是向后顺延寻找后续第一个非停牌且未封死跌停的可卖交易日开盘价真实结算（若直至样本末日仍不可卖则按末日收盘盯市结算）。
+    exit_stuck = (block == "ok") & (
+        (exit_vol <= 0)
+        | (np.isfinite(gap_x) & (gap_x <= -(lim - proto.LIMIT_EPS)))
+    )
+    if np.any(exit_stuck):
+        stuck_indices = np.where(exit_stuck)[0]
+        for k_pos in stuck_indices:
+            cur_x = int(exit_[k_pos])
+            settled = False
+            for nxt in range(cur_x + 1, min(n, cur_x + 30)):
+                v_nxt = vol[nxt]
+                o_nxt = open_[nxt]
+                pc_nxt = close[nxt - 1]
+                if v_nxt > 0 and np.isfinite(o_nxt) and o_nxt > 0 and np.isfinite(pc_nxt) and pc_nxt > 0:
+                    g_nxt = o_nxt / pc_nxt - 1.0
+                    if g_nxt > -(lim - proto.LIMIT_EPS):
+                        exit_open[k_pos] = o_nxt
+                        real_exit_idx[k_pos] = nxt
+                        settled = True
+                        break
+            if not settled:
+                last_idx = n - 1
+                exit_open[k_pos] = close[last_idx] if (np.isfinite(close[last_idx]) and close[last_idx] > 0) else exit_open[k_pos]
+                real_exit_idx[k_pos] = last_idx
 
     with np.errstate(invalid="ignore", divide="ignore"):
         gross = exit_open / entry_open - 1.0
@@ -252,7 +279,7 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
         "fwd_ret": gross[keep],
         "block": block[keep],
         "entry_date": dates[entry[keep]],
-        "exit_date": dates[exit_[keep]],
+        "exit_date": dates[real_exit_idx[keep]],
     })
 
 

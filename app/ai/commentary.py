@@ -703,6 +703,27 @@ def _chip_line(f: dict) -> str:
     return f"- 筹码结构: " + "; ".join(parts) + f"。[{note}]"
 
 
+def _orderbook_line(code: str) -> str:
+    """实时拉取五档买卖挂单、委比、内外盘与主力大单博弈占比，供 AI 点评精准识别压单吸筹或托单诱多。"""
+    try:
+        from app.trade import paper_broker as pb
+        q = pb.fetch_quote_fast(str(code).zfill(6), sync_kline=False)
+        if not q or not q.get("bids"):
+            return ""
+        b_s = ", ".join(f"买{x['level']}={x['price']:.2f}({x['vol_lots']}手)" for x in q["bids"][:5])
+        a_s = ", ".join(f"卖{x['level']}={x['price']:.2f}({x['vol_lots']}手)" for x in q["asks"][:5])
+        return (
+            f"- 实时五档买卖盘口与主力博弈: {q.get('orderbook_verdict', '')}; "
+            f"五档委比={q.get('committee_ratio_pct', 0):+.1f}%(委差{q.get('committee_diff_lots', 0):+d}手); "
+            f"外盘(主动买)={q.get('outer_vol_lots', 0)}手 vs 内盘(主动卖)={q.get('inner_vol_lots', 0)}手(主动买失衡度{q.get('active_buy_imb_pct', 0):+.1f}%); "
+            f"主力大单买占比={q.get('big_buy_pct', 0):.1f}% vs 大单卖占比={q.get('big_sell_pct', 0):.1f}%(大单净占比{q.get('big_net_pct', 0):+.1f}%, 估算主力净流{q.get('net_inflow_yi', 0):+.2f}亿); "
+            f"散户小单买占比={q.get('small_buy_pct', 0):.1f}% vs 小单卖占比={q.get('small_sell_pct', 0):.1f}%; "
+            f"五档买盘[{b_s}]; 五档卖盘[{a_s}]\n"
+        )
+    except Exception:
+        return ""
+
+
 def facts_to_lines(f: dict) -> str:
     """把事实 dict 拼成给模型看的要点列表(纯文本)。ETF 走基金专属分支。"""
     if f.get("is_etf"):
@@ -712,6 +733,7 @@ def facts_to_lines(f: dict) -> str:
     if f.get("resonance"):
         wk = f.get("weekly_state") or ""
         reson = f"- 多周期: 周线趋势={wk}; {f['resonance']}\n"
+    ob_txt = _orderbook_line(f.get("code", ""))
     return (
         f"- 股票: {f['code']} {f['name']} (所属行业: {f['industry']})\n"
         f"- 最新价({price_tag}): {_fmt(f['close'])}  当日涨跌: {_fmt(f['day_chg'])}%\n"
@@ -723,6 +745,7 @@ def facts_to_lines(f: dict) -> str:
         f"- 位置: 处于近60日区间约 {_fmt(f['pos_60'],0)}% 分位, {_pos_60_tag(f['pos_60'])}"
         f"(60日高={_fmt(f['high_60'])})\n"
         f"- 布林带: 上轨={_fmt(f['boll_up'])} 下轨={_fmt(f['boll_low'])}\n"
+        f"{ob_txt}"
         f"{_chip_line(f) + chr(10) if _chip_line(f) else ''}"
         f"{_fundamental_lines(f)}"
     )

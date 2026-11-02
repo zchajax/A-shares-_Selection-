@@ -507,7 +507,7 @@ class ChipHighDense(_ChipShapeBase):
         # 打分: 越密集、位置越高、获利盘越重 → 派发风险越大, 分越高
         score = (self.values["max_conc"] - conc) + pos * 0.5 + profit * 0.3
         reason = (f"集中度{conc:.0f} 位置{pos:.0f} 获利{profit:.0f}% "
-                  f"⚠高位")
+                  f"[!]高位")
         return selected, float(score), reason
 
 

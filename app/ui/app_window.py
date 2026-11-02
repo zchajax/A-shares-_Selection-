@@ -38,6 +38,10 @@ from app.ai import nl_query as ai_nl
 from app.strategy.base import ALL_STRATEGIES
 from app.report import exporter
 from app.ui import probability_desk
+from app.ui import paper_trade_panel
+from app.ui import settings_dialog
+from app.ui import ui_icons
+from app.trade import paper_broker
 
 # 后台线程只负责取数。DearPyGui 只能在主线程改控件，否则进程会直接退出且没有 Traceback。
 _UI_JOBS = queue.Queue()
@@ -421,7 +425,7 @@ def _render_cross_section_params():
                  parent="param_area", wrap=280, color=(130, 130, 130))
     # L3 自适应权重入口:用历史 IC 反推"数据说了算"的权重,一键回填上面滑块
     dpg.add_separator(parent="param_area")
-    dpg.add_button(label="✦ 用数据推荐权重 (L3 自适应)", parent="param_area",
+    dpg.add_button(label="★ 用数据推荐权重 (L3 自适应)", parent="param_area",
                    width=250, height=30, callback=on_open_adaptive_weights)
     dpg.add_text("L3:跑历史 IC 反推技术因子权重(可能为负=反向),对比回测后一键回填。",
                  parent="param_area", wrap=280, color=(130, 130, 130))
@@ -882,7 +886,7 @@ def on_open_adaptive_weights():
         dpg.add_text("确认第②步里\"建议权重\"确实比你现在的强之后,点下面按钮,把这套权重填到左侧滑块上,"
                      "然后直接点『开始选股』就能用了(基本面那两项不变)。",
                      wrap=840, color=(130, 130, 130))
-        dpg.add_button(label="↩ 采用这套权重(填到左侧滑块)", callback=on_apply_adaptive,
+        dpg.add_button(label="采用这套权重(填到左侧滑块)", callback=on_apply_adaptive,
                        width=280, height=32, tag="aw_apply_btn", enabled=False)
 
 
@@ -964,7 +968,7 @@ def _render_adaptive(der, res_def, res_ada, default_w, adaptive_w, panel):
                 dpg.add_text(f"{r['ic_mean']:+.4f}")
                 dpg.add_text(f"{r['ic_ir']:+.3f}")
                 dpg.add_text(f"{r['t_stat']:+.2f}")
-                dpg.add_text("✓ 采用" if selected else "✗ 不用")
+                dpg.add_text("√ 采用" if selected else "× 不用")
                 dpg.add_text(f"{w:+.1f}", color=dcolor)
                 dpg.add_text(direction, color=dcolor)
     dpg.set_value("aw_note", der.get("note", ""))
@@ -2234,7 +2238,7 @@ def on_run_fund_ai_screen():
     if dpg.does_item_exist("fund_ai_btn"):
         dpg.configure_item("fund_ai_btn", enabled=False)
     if dpg.does_item_exist("etf_status"):
-        dpg.set_value("etf_status", f"🤖 正在通过本地 AI 引擎筛选: {q} ...")
+        dpg.set_value("etf_status", f"正在通过本地 AI 引擎筛选: {q} ...")
 
     def worker():
         try:
@@ -2256,7 +2260,7 @@ def on_run_fund_ai_screen():
                         fnl = spec.get("funnel") or f"已筛出 {len(df_hit)} 只"
                         dpg.set_value(
                             "fund_ai_summary_txt",
-                            f"🤖 AI 选基条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n正在调用本地 AI 生成优选点评...",
+                            f"AI 选基条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n正在调用本地 AI 生成优选点评...",
                         )
                     _render_etf(use_ai_df=True)
                 _post_ui(_do_early)
@@ -2272,7 +2276,7 @@ def on_run_fund_ai_screen():
             def apply_ui():
                 if not res.get("ok"):
                     if dpg.does_item_exist("etf_status"):
-                        dpg.set_value("etf_status", f"⚠️ {res.get('error')}")
+                        dpg.set_value("etf_status", f"[!]  {res.get('error')}")
                     return
                 ftype = res.get("fund_type", "mutual")
                 spec = res.get("spec") or {}
@@ -2290,7 +2294,7 @@ def on_run_fund_ai_screen():
                     fnl = spec.get("funnel") or ""
                     dpg.set_value(
                         "fund_ai_summary_txt",
-                        f"🤖 AI 选基条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n{res.get('ai_summary', '')}",
+                        f"AI 选基条件: 【{spec.get('explain', '')}】 | 漏斗: {fnl}\n{res.get('ai_summary', '')}",
                     )
                 _render_etf(use_ai_df=True)
 
@@ -2494,7 +2498,7 @@ def _render_etf(use_ai_df: bool = False):
             STATE["mutual_fund_df"] = df
         if df is None or df.empty:
             if dpg.does_item_exist("etf_status"):
-                dpg.set_value("etf_status", "本地尚无场外公募数据，请点『⚡ 同步最新基金数据』")
+                dpg.set_value("etf_status", "本地尚无场外公募数据，请点『同步最新基金数据』")
             return
         total_n = len(df)
         if use_ai_df and STATE.get("fund_ai_df") is not None and not STATE["fund_ai_df"].empty:
@@ -2516,7 +2520,7 @@ def _render_etf(use_ai_df: bool = False):
                     d["_sort_tmp"] = pd.to_numeric(d[scol], errors="coerce")
                     d = d.sort_values("_sort_tmp", ascending=sasc, na_position="last").drop(columns=["_sort_tmp"]).reset_index(drop=True)
             if dpg.does_item_exist("etf_status"):
-                dpg.set_value("etf_status", f"🤖 {fnl} · 条件: {spec.get('explain', '')}")
+                dpg.set_value("etf_status", f"{fnl} · 条件: {spec.get('explain', '')}")
         else:
             d = df.copy()
             if cat_sel and cat_sel != "全部类别":
@@ -2628,7 +2632,7 @@ def _render_etf(use_ai_df: bool = False):
         STATE["etf_spot"] = df
     if df is None or df.empty:
         if dpg.does_item_exist("etf_status"):
-            dpg.set_value("etf_status", "本地尚无全市场 ETF 快照，请点『⚡ 同步最新基金数据』")
+            dpg.set_value("etf_status", "本地尚无全市场 ETF 快照，请点『同步最新基金数据』")
         return
 
     total_n = len(df)
@@ -2645,7 +2649,7 @@ def _render_etf(use_ai_df: bool = False):
                 d["_sort_tmp"] = pd.to_numeric(d[scol], errors="coerce")
                 d = d.sort_values("_sort_tmp", ascending=sasc, na_position="last").drop(columns=["_sort_tmp"]).reset_index(drop=True)
         if dpg.does_item_exist("etf_status"):
-            dpg.set_value("etf_status", f"🤖 {fnl} · 条件: {spec.get('explain', '')}")
+            dpg.set_value("etf_status", f"{fnl} · 条件: {spec.get('explain', '')}")
     else:
         d = df.copy()
         if cat_sel and cat_sel != "全部类别":
@@ -2729,11 +2733,19 @@ def _render_etf(use_ai_df: bool = False):
             _pct_cell(r.ret_250d)
             cur = float(price) if (price is not None and not pd.isna(price) and price > 0) else 0.0
             note = f"[ETF·{r.category}] 规模{scale or 0:.1f}亿 溢价率{prem or 0:+.2f}%"
-            dpg.add_button(
-                label="+自选", width=50,
-                callback=lambda s, a, u: _add_watch_from(u),
-                user_data=(code, nm, cur, note),
-            )
+            with dpg.group(horizontal=True):
+                dpg.add_button(
+                    label="买入", width=42,
+                    user_data=(code, nm, cur, f"场内ETF({r.category})"),
+                    callback=lambda s, a, u: paper_trade_panel.open_quick_order(
+                        code=u[0], direction="BUY", price=u[2], reason=u[3], name=u[1],
+                    ),
+                )
+                dpg.add_button(
+                    label="+自选", width=46,
+                    callback=lambda s, a, u: _add_watch_from(u),
+                    user_data=(code, nm, cur, note),
+                )
 
 
 def _fmt_amount(v):
@@ -2990,7 +3002,7 @@ def _apply_fund_detail_period_inplace(period_key: str):
     if dpg.does_item_exist("fund_hover_readout"):
         dpg.set_value(
             "fund_hover_readout",
-            f"  |  💡 移动鼠标查看每日明细 ({s['first_date']} ~ {s['last_date']}, 共 {s['n_pts']} 个交易日)",
+            f"  |  移动鼠标查看每日明细 ({s['first_date']} ~ {s['last_date']}, 共 {s['n_pts']} 个交易日)",
         )
 
     # 3) 原地更新曲线数据、图例、标题与坐标轴范围
@@ -3006,9 +3018,9 @@ def _apply_fund_detail_period_inplace(period_key: str):
         dpg.configure_item("fund_series_nav", label=f"单位净值 {s['last_nav']:.4f}")
 
     if dpg.does_item_exist("fund_tab_ret"):
-        dpg.configure_item("fund_tab_ret", label=f"📈 收益率走势 ({s['cur_cum']:+.2f}% vs 基准 {s['b_cum']:+.2f}%)")
+        dpg.configure_item("fund_tab_ret", label=f"收益率走势 ({s['cur_cum']:+.2f}% vs 基准 {s['b_cum']:+.2f}%)")
     if dpg.does_item_exist("fund_tab_nav"):
-        dpg.configure_item("fund_tab_nav", label=f"💰 单位净值走势 (最新 {s['last_nav']:.4f} · 日涨跌 {s['day_chg']:+.2f}%)")
+        dpg.configure_item("fund_tab_nav", label=f"单位净值走势 (最新 {s['last_nav']:.4f} · 日涨跌 {s['day_chg']:+.2f}%)")
     if dpg.does_item_exist("fund_plot_ret"):
         dpg.configure_item(
             "fund_plot_ret",
@@ -3132,11 +3144,11 @@ def _show_fund_detail(code: str, ftype: str = "mutual", use_cached_nav: bool = F
     if dpg.does_item_exist("fund_detail_content"):
         if not (dpg.get_item_children("fund_detail_content", 1) or []):
             dpg.add_text(
-                f"⏳ 正在加载 【{code}  {nm}】 历史净值与同类排名走势...",
+                f"正在加载 【{code}  {nm}】 历史净值与同类排名走势...",
                 parent="fund_detail_content", color=(255, 210, 110),
             )
         elif dpg.does_item_exist("fund_hover_readout"):
-            dpg.set_value("fund_hover_readout", f"  |  ⏳ 正在切换至 【{code}  {nm}】 ...")
+            dpg.set_value("fund_hover_readout", f"  |  正在切换至 【{code}  {nm}】 ...")
 
     def worker():
         nav_df = STATE.get("_cur_fund_nav_df") if (use_cached_nav and STATE.get("_cur_fund_nav_code") == code) else None
@@ -3207,18 +3219,26 @@ def _show_fund_detail(code: str, ftype: str = "mutual", use_cached_nav: bool = F
                     except Exception:
                         pass
 
-            # ---- 1) 顶部产品详情抬头：第1行展示核心指标 + 收起按钮；第2行展示时间段切换按钮 + 鼠标悬停实时读数 ----
+            # ---- 1) 顶部产品详情抬头：第1行展示图标 + 多色富文本核心指标 + 收起按钮；第2行展示时间段切换按钮 + 鼠标悬停实时读数 ----
             with dpg.group(horizontal=True, parent="fund_detail_content"):
+                ui_icons.add_icon("chart_up", size=18)
                 dpg.add_text(f"【{code}  {nm}】", color=(130, 200, 255))
                 dpg.add_text(f"[{cat}]", color=(255, 205, 110))
                 if b_badge:
-                    dpg.add_text(f" ★ {b_badge}", color=(235, 95, 95))
+                    ui_icons.add_icon("star", size=18)
+                    dpg.add_text(f"{b_badge}", color=(235, 95, 95))
+                ui_icons.add_icon("shield", size=18)
                 dpg.add_text(
-                    f" | 成立来最大回撤 {s['since_max_dd']:.2f}% (修复 {s['rec_days_str']}) | 区间回撤 {s['period_max_dd']:.2f}% | 夏普 {s['sharpe']:.2f}",
+                    f"成立来最大回撤 {s['since_max_dd']:.2f}% (修复 {s['rec_days_str']}) | 区间回撤 {s['period_max_dd']:.2f}% | 夏普 {s['sharpe']:.2f}",
                     tag="fund_hdr_metrics",
                     color=(175, 215, 185),
                 )
                 if ftype == "etf":
+                    ui_icons.add_icon("buy", size=18)
+                    dpg.add_button(
+                        label="买入ETF", width=66, height=22,
+                        callback=lambda: paper_trade_panel.open_quick_order(code=code, direction="BUY", price=float(s["last_nav"]), name=nm, reason="基金详情页买入"),
+                    )
                     dpg.add_button(
                         label="打开K线图", width=74, height=22,
                         callback=lambda: _on_pick_code(code),
@@ -3244,12 +3264,12 @@ def _show_fund_detail(code: str, ftype: str = "mutual", use_cached_nav: bool = F
                     if pk == cur_period and dpg.does_item_exist("period_on"):
                         dpg.bind_item_theme(btn_p, "period_on")
                 dpg.add_text(
-                    f"  |  💡 移动鼠标查看每日明细 ({s['first_date']} ~ {s['last_date']}, 共 {s['n_pts']} 个交易日)",
+                    f"  |  移动鼠标查看每日明细 ({s['first_date']} ~ {s['last_date']}, 共 {s['n_pts']} 个交易日)",
                     tag="fund_hover_readout",
                     color=(255, 215, 120),
                 )
 
-            # ---- 2) 左右双栏布局（左：大尺寸 Tab 切换【📈 收益率走势 vs 💰 单位净值走势】 | 右：官方阶段涨幅与同类排名表） ----
+            # ---- 2) 左右双栏布局（左：大尺寸 Tab 切换【收益率走势 vs 单位净值走势】 | 右：官方阶段涨幅与同类排名表） ----
             box_h = int(dpg.get_item_height("fund_detail_box") or MKT_SECTION_HEIGHTS.get("fund_detail_box", 355))
             if box_h < 330:
                 box_h = 355
@@ -3282,7 +3302,7 @@ def _show_fund_detail(code: str, ftype: str = "mutual", use_cached_nav: bool = F
 
                 with dpg.tab_bar(tag="fund_detail_chart_tabs", callback=_on_chart_tab_change):
                     with dpg.tab(
-                        label=f"📈 收益率走势 ({cur_cum:+.2f}% vs 基准 {b_cum:+.2f}%)",
+                        label=f"收益率走势 ({cur_cum:+.2f}% vs 基准 {b_cum:+.2f}%)",
                         tag="fund_tab_ret",
                     ):
                         with dpg.plot(
@@ -3329,7 +3349,7 @@ def _show_fund_detail(code: str, ftype: str = "mutual", use_cached_nav: bool = F
                             )
 
                     with dpg.tab(
-                        label=f"💰 单位净值走势 (最新 {last_nav:.4f} · 日涨跌 {day_chg:+.2f}%)",
+                        label=f"单位净值走势 (最新 {last_nav:.4f} · 日涨跌 {day_chg:+.2f}%)",
                         tag="fund_tab_nav",
                     ):
                         with dpg.plot(
@@ -3492,7 +3512,7 @@ def on_toggle_sidebar(sender=None, app_data=None, user_data=None):
     cur_show = bool(dpg.get_item_configuration("left_panel").get("show", True))
     new_show = not cur_show
     dpg.configure_item("left_panel", show=new_show)
-    lbl = "◀ 侧栏" if new_show else "▶ 展开侧栏"
+    lbl = "<< 侧栏" if new_show else ">> 展开侧栏"
     for b_tag in ("prob_toggle_side_btn", "kl_toggle_side_btn"):
         if dpg.does_item_exist(b_tag):
             dpg.configure_item(b_tag, label=lbl)
@@ -3534,7 +3554,7 @@ def _on_drawer_table_sort(sender, app_data):
 
 
 def _refresh_side_drawer():
-    """刷新左侧『⚡ 快速看盘抽屉』列表，支持单击任意一行秒切 K 线与点击可量化列排序。"""
+    """刷新左侧『快速看盘抽屉』列表，支持单击任意一行秒切 K 线与点击可量化列排序。"""
     if not dpg.does_item_exist("side_drawer_table"):
         return
     mode = STATE.get("drawer_mode", "picks")
@@ -3626,16 +3646,39 @@ def _step_drawer_stock(delta: int):
 
 
 def _on_key_step_stock(sender, app_data):
-    """支持键盘 PageUp/PageDown 或在 K 线页按 ↑/↓ 方向键快速翻看下一只股票 K 线。"""
+    """
+    仅当用户正处于『K线 & 个股诊断』页且真实按下了物理键盘的 PageUp/PageDown 或 ↑/↓ 键时，
+    切换上一只/下一只股票 K 线。
+    注：DearPyGui 2.x 中 dpg.mvKey_Prior(33)/mvKey_Next(34) 是旧版遗留值(<512)，在底层 ImGui::GetKeyData
+    中会产生负数下标越界(33-512=-479)读取随机内存导致无限自动连跳！因此这里仅监听 >=515 的合法 ImGuiKey，
+    并通过 Win32 GetAsyncKeyState 二次校验物理按键确实处于按下状态。
+    """
     if not STATE.get("cur_code"):
         return
-    # 若正在搜索输入框内打字，不拦截按键
-    for inp in ("kl_search_in", "prob_search", "alert_code"):
+    # 仅在 K 线页可见时响应键盘翻票
+    if dpg.does_item_exist("pd_day") and not dpg.is_item_visible("pd_day"):
+        return
+    # 若正在任何输入框内打字，不拦截按键
+    for inp in ("kl_search_in", "prob_search", "alert_code", "pt_in_code", "fund_kw_in", "fund_ai_query_in", "prob_ai_query_in"):
         if dpg.does_item_exist(inp) and dpg.is_item_active(inp):
             return
-    if app_data in (dpg.mvKey_Prior, dpg.mvKey_Up):
+    now = _time.monotonic()
+    if now - STATE.get("_last_key_step_ts", 0.0) < 0.18:
+        return
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        up_pressed = bool((u32.GetAsyncKeyState(0x26) & 0x8000) or (u32.GetAsyncKeyState(0x21) & 0x8000))
+        dn_pressed = bool((u32.GetAsyncKeyState(0x28) & 0x8000) or (u32.GetAsyncKeyState(0x22) & 0x8000))
+    except Exception:
+        up_pressed = (app_data in (515, 517))
+        dn_pressed = (app_data in (516, 518))
+
+    if up_pressed and app_data in (515, 517):
+        STATE["_last_key_step_ts"] = now
         _step_drawer_stock(-1)
-    elif app_data in (dpg.mvKey_Next, dpg.mvKey_Down):
+    elif dn_pressed and app_data in (516, 518):
+        STATE["_last_key_step_ts"] = now
         _step_drawer_stock(1)
 
 
@@ -4300,7 +4343,7 @@ def on_refresh_realtime():
         fired = realtime.check_alerts(spot)
         _render_alerts(fired)
         if fired:
-            _set_status(f"⚠ {len(fired)} 条预警触发! 见自选持仓页")
+            _set_status(f"[!] {len(fired)} 条预警触发! 见自选持仓页")
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -4382,7 +4425,7 @@ def _render_alerts(fired):
     for f in fired:
         chg = f.get("chg_pct")
         color = RED if (chg is not None and chg > 0) else GREEN
-        txt = f"⚠ {f['code']} {f['name']}  现价{f['price']:g}"
+        txt = f"[!] {f['code']} {f['name']}  现价{f['price']:g}"
         if chg is not None:
             txt += f"  {chg:+.2f}%"
         txt += "  |  " + "; ".join(f["reasons"])
@@ -4700,7 +4743,7 @@ def _render_market(idx_df, act, summ):
                     skew = mean - med
                     if abs(skew) >= 0.5:
                         if skew > 0:
-                            tip = "  ⚠均值>>中位数·少数大票拉高指数,多数股更弱"
+                            tip = "  [!]均值>>中位数·少数大票拉高指数,多数股更弱"
                         else:
                             tip = "  均值<<中位数·少数大票拖累指数,多数股更强"
                         dpg.add_text(tip, color=(200, 170, 110))
@@ -5539,7 +5582,7 @@ def on_refresh_market(sender=None, app_data=None, user_data=None):
                 sync_clk = datetime.now().strftime("%H:%M:%S")
                 STATE["mkt_last_ts"] = ts
                 STATE["mkt_last_sync_clock"] = sync_clk
-                tag = "(⏱ 定时刷新开启中)" if STATE.get("mkt_poll_on") else ""
+                tag = "(定时刷新开启中)" if STATE.get("mkt_poll_on") else ""
                 if dpg.does_item_exist("mkt_status"):
                     dpg.set_value("mkt_status", f"已更新 · 行情时间 {ts} | 本地同步 {sync_clk} {tag}")
             except Exception as e:  # noqa
@@ -5601,7 +5644,7 @@ def _mkt_poll_worker():
                 last_ts = STATE.get("mkt_last_ts") or "—"
                 _post_ui(
                     lambda sq=cur_seq, lt=last_ts: dpg.set_value(
-                        "mkt_status", f"⏱ 正在同步最新盘面 (第{sq}次自动刷新 · 上次行情 {lt})..."
+                        "mkt_status", f"正在同步最新盘面 (第{sq}次自动刷新 · 上次行情 {lt})..."
                     ) if dpg.does_item_exist("mkt_status") else None
                 )
                 try:
@@ -5644,7 +5687,7 @@ def _mkt_poll_worker():
                             if dpg.does_item_exist("mkt_status"):
                                 dpg.set_value(
                                     "mkt_status",
-                                    f"已更新 · 行情时间 {ts} | 本地同步 {sync_clk} (⏱ 第{sq}次自动刷新 · {MKT_POLL_INTERVAL}秒后更新)",
+                                    f"已更新 · 行情时间 {ts} | 本地同步 {sync_clk} (第{sq}次自动刷新 · {MKT_POLL_INTERVAL}秒后更新)",
                                 )
                         except Exception as e:  # noqa
                             traceback.print_exc()
@@ -5670,7 +5713,7 @@ def _mkt_poll_worker():
                     _post_ui(
                         lambda r_sec=rem, sq=poll_seq, t_s=ts_show, c_s=clk_show: dpg.set_value(
                             "mkt_status",
-                            f"已更新 · 行情时间 {t_s} | 本地同步 {c_s} (⏱ 第{sq}次自动刷新 · {r_sec}秒后下次更新)",
+                            f"已更新 · 行情时间 {t_s} | 本地同步 {c_s} (第{sq}次自动刷新 · {r_sec}秒后下次更新)",
                         ) if (dpg.does_item_exist("mkt_status") and STATE.get("mkt_poll_on")) else None
                     )
             for _ in range(2):
@@ -5686,7 +5729,7 @@ def on_toggle_mkt_poll(sender=None, app_data=None, user_data=None):
         STATE["active_is_market"] = True
         STATE["mkt_poll_on"] = True
         if dpg.does_item_exist("mkt_status"):
-            dpg.set_value("mkt_status", f"⏱ 盘中定时刷新已开启(每{MKT_POLL_INTERVAL}秒) · 正在同步最新盘面...")
+            dpg.set_value("mkt_status", f"盘中定时刷新已开启(每{MKT_POLL_INTERVAL}秒) · 正在同步最新盘面...")
         t = threading.Thread(target=_mkt_poll_worker, daemon=True)
         STATE["mkt_poll_thread"] = t
         t.start()
@@ -6161,7 +6204,7 @@ def _compose_kline_info(code):
             sev = ev.get("severity")
             summ = ev.get("summary") or ""
             ev_col = (240, 80, 80) if sev == "veto" else ((255, 190, 80) if sev == "warn" else RED)
-            tag_p = "🚨排雷 " if sev == "veto" else ("⚠提醒 " if sev == "warn" else "★催化 ")
+            tag_p = "[!]排雷 " if sev == "veto" else ("[!]提醒 " if sev == "warn" else "★催化 ")
             fields.append([(tag_p, INFO_LABEL), (summ, ev_col)])
     except Exception:
         pass
@@ -6217,6 +6260,35 @@ def _add_cur_kline_to_watch():
         _add_watch_from((code, q.get("name") or code, float(q.get("close") or 0), note))
     else:
         _add_watch_code(code, "K线页添加")
+
+
+def _open_kline_quick_trade(direction: str = "BUY"):
+    """在K线页直接呼出当前标的的模拟实盘下单柜台(自动带入止损/止盈/建议仓位)。"""
+    code = STATE.get("cur_code")
+    if not code:
+        _set_status("请先选择一只股票或ETF查看K线再下单")
+        return
+    q = probability_desk.get_stock_quant_info(code) or {}
+    setups = "/".join((q.get("setups") or [])[:2]) or "K线页委托"
+    paper_trade_panel.open_quick_order(
+        code=code,
+        direction=direction,
+        price=float(q.get("close") or 0.0),
+        stop_loss=float(q.get("stop_loss") or 0.0),
+        take_profit=float(q.get("take_profit") or 0.0),
+        pos_pct=float(q.get("pos_pct") or 10.0) or 10.0,
+        reason=setups,
+        name=str(q.get("name") or db.name_of(code) or code),
+    )
+
+
+def _on_paper_trade_changed(changed_code: str | None = None):
+    """当模拟交易下单、撤单或挂单撮合成交后，若当前K线正显示该标的，立即重绘K线以刷新[B]/[S]/挂单线。"""
+    cur_c = STATE.get("cur_code")
+    if cur_c and (changed_code is None or str(changed_code).zfill(6) == str(cur_c).zfill(6)):
+        p = STATE.get("cur_period", "D")
+        if p in ("D", "W", "M"):
+            show_kline(cur_c, p)
 
 
 def _update_kline_info(code):
@@ -6425,13 +6497,85 @@ def show_kline(code, period=None):
                                 label=f"现价 {last_c:.2f}")
             p_anno_col = (235, 75, 75, 255) if last_chg >= 0 else (50, 195, 110, 255)
             dpg.add_plot_annotation(
-                label=f"◀ 现价 {last_c:.2f} ({last_chg:+.2f}%)",
+                label=f"← 现价 {last_c:.2f} ({last_chg:+.2f}%)",
                 default_value=(xs[-1], last_c),
                 offset=(-12, 0),
                 color=p_anno_col,
                 clamped=True,
                 parent="kplot",
             )
+            # ---- 绘制模拟实盘交易标记：买入[B] / 卖出[S] 点位、当前持仓成本线、未成交挂单线 ----
+            try:
+                _marks = paper_broker.get_symbol_chart_marks(code)
+                _date_to_x = {str(d)[:10]: float(i) for i, d in enumerate(dates)}
+                # 1) 当前持仓均价线 + 持仓止损/止盈线
+                _pos = _marks.get("position")
+                if _pos and _pos.get("total_qty", 0) > 0:
+                    _avg_c = float(_pos["avg_cost"])
+                    _ppct = float(_pos["pnl_pct"])
+                    dpg.add_line_series(
+                        [xs[0], xs[-1]], [_avg_c, _avg_c], parent=ky,
+                        label=f"持仓均价 {_avg_c:.2f} ({_pos['total_qty']}股 · {_ppct:+.2f}%)",
+                    )
+                    dpg.add_plot_annotation(
+                        label=f"★ 持仓成本 {_avg_c:.2f} ({_pos['total_qty']}股 · 浮盈{_ppct:+.2f}%)",
+                        default_value=(xs[max(0, len(xs) - 18)], _avg_c),
+                        offset=(0, -14),
+                        color=(80, 175, 255, 255),
+                        clamped=True,
+                        parent="kplot",
+                    )
+                # 2) 未成交挂单参考线 (PENDING)
+                for _po in (_marks.get("pending_orders") or [])[:4]:
+                    _op = float(_po["order_price"])
+                    _oq = int(_po["order_qty"])
+                    _odir = "挂买" if _po["direction"] == "BUY" else "挂卖"
+                    dpg.add_line_series(
+                        [xs[0], xs[-1]], [_op, _op], parent=ky,
+                        label=f"{_odir} #{_po['order_id']} {_op:.2f}×{_oq}",
+                    )
+                    dpg.add_plot_annotation(
+                        label=f"{_odir} #{_po['order_id']} @ {_op:.2f} ({_oq}股)",
+                        default_value=(xs[-1], _op),
+                        offset=(-14, 14 if _po["direction"] == "BUY" else -14),
+                        color=(255, 210, 80, 255),
+                        clamped=True,
+                        parent="kplot",
+                    )
+                # 3) 历史买入 [B] / 卖出 [S] 成交点位标记
+                _day_slot_cnt: dict[tuple[float, str], int] = {}
+                for _tr in reversed(_marks.get("trades") or []):
+                    _td = str(_tr.get("trade_date") or "")[:10]
+                    _tx = _date_to_x.get(_td, float(xs[-1]))
+                    _tp_val = float(_tr.get("price") or last_c)
+                    _tq = int(_tr.get("qty") or 0)
+                    _tdir = str(_tr.get("direction") or "BUY")
+                    _k_slot = (_tx, _tdir)
+                    _seq = _day_slot_cnt.get(_k_slot, 0)
+                    _day_slot_cnt[_k_slot] = _seq + 1
+                    if _tdir == "BUY":
+                        _b_lbl = f"▲ [B 买入] {_tp_val:.2f} × {_tq}股"
+                        dpg.add_plot_annotation(
+                            label=_b_lbl,
+                            default_value=(_tx, _tp_val),
+                            offset=(-10, 18 + _seq * 18),
+                            color=(240, 65, 65, 255),
+                            clamped=True,
+                            parent="kplot",
+                        )
+                    else:
+                        _rpnl = float(_tr.get("realized_pnl") or 0.0)
+                        _s_lbl = f"▼ [S 卖出] {_tp_val:.2f} × {_tq}股 ({_rpnl:+.0f}元)"
+                        dpg.add_plot_annotation(
+                            label=_s_lbl,
+                            default_value=(_tx, _tp_val),
+                            offset=(-10, -18 - _seq * 18),
+                            color=(45, 200, 115, 255),
+                            clamped=True,
+                            parent="kplot",
+                        )
+            except Exception as _e_mk:
+                print(f"[warn] 绘制K线模拟交易标记异常: {_e_mk}")
             # 自定义悬停提示(跟随鼠标定位到最近蜡烛),初始隐藏
             dpg.add_plot_annotation(
                 tag="kanno", label="", default_value=(0, 0),
@@ -6769,7 +6913,7 @@ def _on_fund_plot_hover(sender, app_data):
             b_inline = f"  |  {b_name}: {float(b_list[idx]):+.2f}%" if idx < len(b_list) else ""
             dpg.set_value(
                 "fund_hover_readout",
-                f"  |  📅 {dt_s}   区间涨跌幅: {f_pct:+.2f}% (当日 {d_chg:+.2f}%)   单位净值: {hc['navs'][idx]:.4f}{b_inline}",
+                f"  |  {dt_s}   区间涨跌幅: {f_pct:+.2f}% (当日 {d_chg:+.2f}%)   单位净值: {hc['navs'][idx]:.4f}{b_inline}",
             )
         return
     else:
@@ -6803,7 +6947,7 @@ def _on_fund_plot_hover(sender, app_data):
         if dpg.does_item_exist("fund_hover_readout"):
             dpg.set_value(
                 "fund_hover_readout",
-                f"  |  📅 {dt_s}   单位净值: {nv:.4f}   当日涨跌: {d_chg:+.2f}% (区间涨跌幅: {f_pct:+.2f}%)",
+                f"  |  {dt_s}   单位净值: {nv:.4f}   当日涨跌: {d_chg:+.2f}% (区间涨跌幅: {f_pct:+.2f}%)",
             )
         return
     else:
@@ -6821,26 +6965,34 @@ KEY2STRATEGY_LABEL = {key: cls.name for key, cls in ALL_STRATEGIES.items()}
 def build_ui():
     dpg.create_context()
     load_chinese_font()
+    ui_icons.init_icons()
     db.init_db()
     _make_bar_themes()
 
     with dpg.window(tag="root"):
         with dpg.group(horizontal=True):
-            # ===== 左侧控制面板：紧凑数据区 + ⚡快速选股看盘抽屉 (支持一键折叠) =====
+            # ===== 左侧控制面板：紧凑数据区 + 快速选股看盘抽屉 (支持一键折叠) =====
             with dpg.child_window(width=285, tag="left_panel"):
                 with dpg.group(horizontal=True):
-                    dpg.add_text("量化交易终端", color=(80, 175, 255))
+                    ui_icons.add_icon("chart_up", size=18)
+                    dpg.add_text("量化终端", color=(80, 175, 255))
+                    ui_icons.add_icon("settings", size=18)
                     dpg.add_button(
-                        label="◀ 隐藏侧栏", width=82, height=22,
+                        label="系统设置", width=68, height=22,
+                        callback=lambda: settings_dialog.open_settings_dialog(),
+                    )
+                    dpg.add_button(
+                        label="←隐藏", width=52, height=22,
                         callback=on_toggle_sidebar,
                     )
                 dpg.add_text("", tag="cache_info", wrap=268, color=(160, 200, 255))
                 dpg.add_text("", tag="market_info", wrap=268, color=(150, 210, 160))
 
                 with dpg.group(horizontal=True):
+                    ui_icons.add_icon("bolt", size=18)
                     dpg.add_button(
-                        label="⚡ 极速增量更新", callback=on_update_data,
-                        width=165, height=28,
+                        label="极速增量更新", callback=on_update_data,
+                        width=145, height=28,
                     )
                     dpg.add_input_int(
                         label="", default_value=6000,
@@ -6866,9 +7018,10 @@ def build_ui():
                 dpg.add_text("", tag="side_strategy", wrap=268, color=(175, 185, 200))
                 dpg.add_separator()
 
-                # ---- ⚡ 快速看盘抽屉：在 K 线页或任意页单击直接切图，免去切 Tab 来回翻找 ----
+                # ---- 快速看盘抽屉：在 K 线页或任意页单击直接切图，免去切 Tab 来回翻找 ----
                 with dpg.group(horizontal=True):
-                    dpg.add_text("⚡ 快速看盘", color=(120, 220, 160))
+                    ui_icons.add_icon("bolt", size=18)
+                    dpg.add_text("快速看盘", color=(120, 220, 160))
                     dpg.add_button(
                         label="▲上一只", width=58, height=22,
                         callback=lambda: _step_drawer_stock(-1),
@@ -6915,7 +7068,7 @@ def build_ui():
                         # --- 侧栏开关 + 上下翻票 + 搜索 + 周期 + AI点评 + 叠加与视野 ---
                         with dpg.group(horizontal=True):
                             dpg.add_button(
-                                label="◀ 侧栏", tag="kl_toggle_side_btn",
+                                label="<< 侧栏", tag="kl_toggle_side_btn",
                                 width=58, height=26, callback=on_toggle_sidebar,
                             )
                             dpg.add_button(
@@ -6946,10 +7099,21 @@ def build_ui():
                             dpg.add_button(label="分时", width=46, height=26,
                                            tag="pd_min",
                                            callback=lambda: _switch_period("MIN"))
+                            ui_icons.add_icon("ai", size=18)
                             dpg.add_button(label="AI深度点评", width=84, height=26,
                                            tag="ai_comment_btn",
                                            callback=on_ai_comment)
-                            dpg.add_button(label="+加自选(带止损)", width=114, height=26,
+                            ui_icons.add_icon("buy", size=18)
+                            dpg.add_button(
+                                label="买入", width=52, height=26,
+                                callback=lambda: _open_kline_quick_trade("BUY"),
+                            )
+                            ui_icons.add_icon("sell", size=18)
+                            dpg.add_button(
+                                label="卖出", width=52, height=26,
+                                callback=lambda: _open_kline_quick_trade("SELL"),
+                            )
+                            dpg.add_button(label="+加自选", width=64, height=26,
                                            callback=_add_cur_kline_to_watch)
                             dpg.add_checkbox(
                                 label="止损/止盈线", tag="kl_opt_sltp", default_value=True,
@@ -7249,18 +7413,20 @@ def build_ui():
                                 label="○ 场外公募基金 (20000+只多周期业绩筛选)", tag="fund_mode_mf_btn",
                                 width=285, height=30, callback=lambda: _switch_fund_mode("mutual"),
                             )
+                            ui_icons.add_icon("refresh", size=18)
                             dpg.add_button(
-                                label="⚡ 同步最新基金数据", callback=on_refresh_etf,
-                                width=160, height=30, tag="etf_run_btn",
+                                label="同步最新基金数据", callback=on_refresh_etf,
+                                width=150, height=30, tag="etf_run_btn",
                             )
                             dpg.add_button(
                                 label="重置筛选", width=80, height=30,
                                 callback=lambda: apply_fund_preset("reset"),
                             )
 
-                        # 🤖 本地 AI 自然语言选基栏（调用本地 config.json 模型 + 深度核验回撤/规模/机构占比/夏普/经理年限）
+                        # 本地 AI 自然语言选基栏（调用本地 config.json 模型 + 深度核验回撤/规模/机构占比/夏普/经理年限）
                         with dpg.group(horizontal=True):
-                            dpg.add_text("🤖 AI选基:", color=(255, 215, 110))
+                            ui_icons.add_icon("ai", size=18)
+                            dpg.add_text("AI选基:", color=(255, 215, 110))
                             dpg.add_input_text(
                                 tag="fund_ai_query_in",
                                 hint="直接输入自然语言条件，如：年化3%左右，最大回撤2%以内，基金规模10-50亿，机构占比不超过80%",
@@ -7270,11 +7436,12 @@ def build_ui():
                                 callback=lambda s, a: on_run_fund_ai_screen(),
                             )
                             dpg.add_button(
-                                label="🤖 AI 智能选基", tag="fund_ai_btn",
+                                label="AI 智能选基", tag="fund_ai_btn",
                                 width=115, height=26,
                                 callback=lambda: on_run_fund_ai_screen(),
                             )
-                            dpg.add_text(" 灵感:", color=(155, 195, 240))
+                            ui_icons.add_icon("bolt", size=18)
+                            dpg.add_text("灵感:", color=(155, 195, 240))
                             for _flbl, _fq in (
                                 ("50亿老牌低回撤债", "成立时间长、机构占比80%以下、排名靠前的债基、回撤小的债基、规模50亿以上"),
                                 ("年化3%极低回撤债", "帮我选几个年化百分之3左右，最大回撤百分之二，基金规模10-50亿，机构占比不超过百分之八十的基金"),
@@ -7488,7 +7655,20 @@ def build_ui():
                             for col in ["代码", "名称", "价≤", "价≥", "跌幅≤%", "涨幅≥%", "备注", "操作"]:
                                 dpg.add_table_column(label=col)
 
+                    # --- Tab 7: 全真模拟实盘交易 (Paper Trading & QMT Ready) ---
+                    with dpg.tab(label="模拟实盘交易", tag="tab_paper_trade"):
+                        paper_trade_panel.mount(
+                            on_pick_code=_on_pick_code,
+                            on_trade_changed=_on_paper_trade_changed,
+                            post_ui=_post_ui,
+                            get_quant_info=probability_desk.get_stock_quant_info,
+                        )
+
     # 初始化
+    settings_dialog.init_settings_dialog(
+        post_ui=_post_ui,
+        on_saved=lambda cfg: _set_status(f"[√] 系统设置已更新 (AI模型: {cfg['ai']['model']})"),
+    )
     _refresh_cache_info()
     _refresh_market_state()
     _refresh_watchlist()
@@ -7508,8 +7688,9 @@ def build_ui():
                                    callback=_mkt_drag_move)
         dpg.add_mouse_release_handler(button=dpg.mvMouseButton_Left,
                                       callback=_mkt_drag_end)
-        dpg.add_key_press_handler(dpg.mvKey_Prior, callback=_on_key_step_stock)
-        dpg.add_key_press_handler(dpg.mvKey_Next, callback=_on_key_step_stock)
+        # 515=Up, 516=Down, 517=ImGuiKey_PageUp, 518=ImGuiKey_PageDown (禁用旧版越界的 mvKey_Prior=33 / mvKey_Next=34)
+        dpg.add_key_press_handler(517, callback=_on_key_step_stock)
+        dpg.add_key_press_handler(518, callback=_on_key_step_stock)
         dpg.add_key_press_handler(dpg.mvKey_Up, callback=_on_key_step_stock)
         dpg.add_key_press_handler(dpg.mvKey_Down, callback=_on_key_step_stock)
 

@@ -350,7 +350,7 @@ def run_ai_fund_screen(query: str, progress_cb=None, on_rows_ready=None) -> dict
       4) 严格过滤所有硬指标，并调用本地 AI 生成投研总结与单基优选亮点。
     """
     if progress_cb:
-        progress_cb("🤖 正在解析你的选基条件...")
+        progress_cb("正在解析你的选基条件...")
     spec = parse_fund_query(query)
     ftype = spec.get("fund_type") or "mutual"
 
@@ -360,7 +360,7 @@ def run_ai_fund_screen(query: str, progress_cb=None, on_rows_ready=None) -> dict
         df = db.load_mutual_fund_rank()
 
     if df is None or df.empty:
-        return {"ok": False, "error": "本地基金库为空，请先点『⚡ 同步最新基金数据』", "spec": spec}
+        return {"ok": False, "error": "本地基金库为空，请先点『同步最新基金数据』", "spec": spec}
 
     d = df.copy()
     cat = spec.get("category")
@@ -1006,7 +1006,13 @@ def parse_stock_query(query: str) -> dict:
     return rule_spec
 
 
-def run_ai_stock_screen(query: str, all_rows: list[dict], progress_cb=None, on_rows_ready=None) -> dict:
+def run_ai_stock_screen(
+    query: str,
+    all_rows: list[dict],
+    progress_cb=None,
+    on_rows_ready=None,
+    strict_only: bool = False,
+) -> dict:
     """
     在今日作战台的全市场股票列表 (all_rows) 上执行本地 AI 自然语言选股：
       1) 解析自然语言条件 spec（支持 21 项定量与模糊语义指标）；
@@ -1014,7 +1020,7 @@ def run_ai_stock_screen(query: str, all_rows: list[dict], progress_cb=None, on_r
       3) 先在 50ms 内秒出表格，再异步调用本地 AI 输出组合综述与重点个股看点。
     """
     if progress_cb:
-        progress_cb("🤖 正在解析你的选股条件...")
+        progress_cb("正在解析你的选股条件...")
     spec = parse_stock_query(query)
     if not all_rows:
         return {"ok": False, "error": "当前作战台暂无股票数据，请先点『重算模型』", "spec": spec}
@@ -1244,14 +1250,18 @@ def run_ai_stock_screen(query: str, all_rows: list[dict], progress_cb=None, on_r
         f_str = f"全市场{len(all_rows)}只 → 排雷/行业过审{n_no_veto}只 → 估值过审{n_val_pass}只 → 盈利/分红/成长达标{len(matched_list)}只"
         return matched_list, f_str
 
-    matched, funnel_str = _run_filter(relax=0.0)
+    strict_matched, funnel_str = _run_filter(relax=0.0)
+    matched = list(strict_matched)
+    relaxed_rows = []
     relaxed_note = ""
-    if len(matched) < 3:
+    if not strict_only and len(matched) < 3:
         m_relax, _ = _run_filter(relax=1.0)
         if len(m_relax) > len(matched):
+            relaxed_rows = m_relax
             matched = m_relax
-            relaxed_note = "（严选命中较少，已自动为您弹性放宽约20%边际阈值补充高匹配候补股）"
+            relaxed_note = "（严选命中较少，已自动为您弹性放宽约20%边际阈值补充高匹配观察股；注：自动交易仅执行严选池）"
     spec["funnel"] = funnel_str + relaxed_note
+    spec["strict_count"] = len(strict_matched)
 
     is_stable_div = bool(spec.get("stable_dividend", False))
     dy_min = spec.get("div_yield_min")
