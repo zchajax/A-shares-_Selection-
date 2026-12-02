@@ -41,14 +41,30 @@ def stamp_rate(date) -> float:
     return STAMP_AFTER if str(date) >= STAMP_DATE else STAMP_BEFORE
 
 
-def limit_ratio(code: str) -> float:
-    """板块涨跌停幅度。样本从 2021 年起，创业板已是 20%。没有逐日 ST 标记，不用 5%。"""
+CHINEXT_20PCT_DATE = "2020-08-24"
+
+
+def limit_ratio(code: str, date: str | None = None) -> float:
+    """板块涨跌停幅度。创业板 2020-08-24 注册制改革前为 10%，改革起为 20%。没有逐日 ST 标记，不用 5%。"""
     c = str(code).zfill(6)
-    if c.startswith(("688", "689", "300", "301")):
+    if c.startswith(("688", "689")):
+        return 0.20
+    if c.startswith(("300", "301")):
+        if date is not None and str(date)[:10] < CHINEXT_20PCT_DATE:
+            return 0.10
         return 0.20
     if c.startswith(("8", "4", "92")):
         return 0.30
     return 0.10
+
+
+def limit_ratio_array(code: str, dates_arr) -> np.ndarray:
+    """按逐日日期返回板块涨跌停幅度数组（精准区分创业板 2020-08-24 前 10% 与后 20%）。"""
+    c = str(code).zfill(6)
+    d = np.asarray(dates_arr, dtype=str)
+    if c.startswith(("300", "301")):
+        return np.where(d < CHINEXT_20PCT_DATE, 0.10, 0.20)
+    return np.full(d.shape, limit_ratio(c), dtype=float)
 
 
 def is_limit_up_gap(gap: float, limit: float) -> bool:

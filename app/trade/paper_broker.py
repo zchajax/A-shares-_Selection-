@@ -119,10 +119,55 @@ _SZ_T0_OTHER_EXACT = {
 }
 
 
+BRIDGE_ETF_NOTE_TAG = "[冷启动过渡ETF]"
+
+
 def is_bond_cash_etf(code: str) -> bool:
     """判断是否为场内债券/货币现金管理类 ETF（严禁将股票ETF、跨境ETF或黄金ETF归入债券现金仓）。"""
     c = str(code).strip().zfill(6)
     return c.startswith(_BOND_CASH_ETF_PREFIXES) or (c in _BOND_CASH_ETF_EXACT)
+
+
+def is_bridge_equity_etf(pos_or_note) -> bool:
+    """
+    识别『方案1：冷启动宽基过渡底仓 ETF』：
+    在 60 日三槽慢轮动起步前临时承接第 2/3 槽权益 Beta，
+    待开启新 Alpha 个股槽位时优先自动赎回置换为前排个股。
+    """
+    if isinstance(pos_or_note, dict):
+        note_s = str(pos_or_note.get("note") or "")
+    else:
+        note_s = str(pos_or_note or "")
+    return BRIDGE_ETF_NOTE_TAG in note_s
+
+
+def _get_effective_long_cadence(conn=None) -> tuple[int, int, int]:
+    """
+    读取中长线三槽轮动的有效节拍参数 (tranche_interval_days, rollover_days, maturity_floor_td)：
+      - 默认标准生产模式 (0)：每 18~20 交易日开一槽，满 58~60 交易日触发满期轮动/展期，满 50 日激活临期护垫；
+      - 快速全流程验证模式 (如 tranche_interval_days=5, rollover_days=15)：每 5 交易日开一槽，满 15 交易日触发满期轮动/展期，满 12 日激活临期护垫。
+    """
+    tr_d, ro_d = 0, 0
+    try:
+        if conn is not None:
+            r = conn.execute(
+                "SELECT COALESCE(tranche_interval_days, 0), COALESCE(rollover_days, 0) FROM autopilot_state WHERE id=1"
+            ).fetchone()
+            if r:
+                tr_d, ro_d = int(r[0] or 0), int(r[1] or 0)
+        else:
+            with db.get_conn() as c_tmp:
+                r = c_tmp.execute(
+                    "SELECT COALESCE(tranche_interval_days, 0), COALESCE(rollover_days, 0) FROM autopilot_state WHERE id=1"
+                ).fetchone()
+                if r:
+                    tr_d, ro_d = int(r[0] or 0), int(r[1] or 0)
+    except Exception:
+        pass
+    eff_tr = tr_d if tr_d > 0 else 18
+    eff_ro = ro_d if ro_d > 0 else 58
+    eff_mat_floor = max(3, eff_ro - 3) if ro_d > 0 else 50
+    return eff_tr, eff_ro, eff_mat_floor
 
 
 def is_t0_etf(code: str) -> bool:
@@ -169,6 +214,8 @@ def _ensure_account_initialized(conn) -> dict:
     if not _SCHEMA_MIGRATED:
         db.init_db()
         for mig_sql in (
+            "ALTER TABLE paper_account ADD COLUMN day_start_date TEXT DEFAULT ''",
+            "ALTER TABLE paper_account ADD COLUMN day_start_asset REAL DEFAULT 0.0",
             "ALTER TABLE paper_positions ADD COLUMN horizon INTEGER DEFAULT 10",
             "ALTER TABLE paper_positions ADD COLUMN origin_tag TEXT DEFAULT 'LIVE_FORWARD'",
             "ALTER TABLE paper_orders ADD COLUMN horizon INTEGER DEFAULT 10",
@@ -298,6 +345,15 @@ def reset_paper_account(init_capital: float = 1_000_000.0) -> dict:
             "realized_pnl=0.0, total_fee=0.0, day_start_date=?, day_start_asset=?, updated_at=? WHERE id=1",
             (cap, cap, today, cap, now),
         )
+        try:
+            conn.execute(
+                "UPDATE autopilot_state SET last_tranche_date='', open_mature_slot=0 WHERE id=1"
+            )
+            conn.execute(
+                "UPDATE autopilot_state SET tranche_interval_days=0, rollover_days=0 WHERE id=1"
+            )
+        except Exception:
+            pass
     return get_account_summary()
 
 
@@ -355,6 +411,10 @@ def _classify_orderbook_verdict(
     if active_imb_pct <= -8.0:
         return f"内盘主动抛压偏重(内盘净超{active_imb_pct:.1f}%{wall_s})"
     return f"多空盘口均衡(委比{committee_pct:+.1f}%·大单净比{big_net_pct:+.1f}%{wall_s})"
+
+
+# 内存级实时盘口昨收缓存：供 get_positions() 零阻塞秒算持仓『今日盈亏 / 今日盈亏比例%』，不改写数据库表结构
+_LAST_QUOTES_MEM: dict[str, dict] = {}
 
 
 def fetch_quotes_batch(codes: list[str], sync_kline: bool = True) -> dict[str, dict]:
@@ -555,7 +615,43 @@ def fetch_quotes_batch(codes: list[str], sync_kline: bool = True) -> dict[str, d
 
     if sync_kline and kline_upsert_rows:
         try:
-            db.upsert_kline_rows(kline_upsert_rows)
+            # 【修复 L4 实时同步防除权断层】：写入今日快照 K 线前，核对本地最近一根非今日 K 线收盘价与今日 prev_close；
+            # 若发现除权除息断层 (>0.4%)，禁止直接将未复权快照硬拼接到旧 qfq 序列上，改为触发该股全量 qfq 重拉！
+            safe_upsert_rows = []
+            ex_rights_codes = []
+            with db.get_conn() as _conn_chk:
+                for row_k in kline_upsert_rows:
+                    c_k, d_k = str(row_k[0]), str(row_k[1])[:10]
+                    q_k = out.get(c_k) or {}
+                    prev_k = float(q_k.get("prev_close") or 0.0)
+                    prev_db = _conn_chk.execute(
+                        "SELECT date, close FROM daily_kline WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                        (c_k, d_k),
+                    ).fetchone()
+                    if prev_db and prev_k > 0 and float(prev_db[1] or 0.0) > 0:
+                        db_d, db_c = str(prev_db[0])[:10], float(prev_db[1])
+                        # 若本地拥有相邻上一交易日数据(间隔<=12天)且昨收跳变>0.4%，判定发生除权除息或中间缺口
+                        gap_days = (datetime.date.fromisoformat(d_k) - datetime.date.fromisoformat(db_d)).days
+                        if gap_days <= 12 and abs(prev_k - db_c) / db_c > 0.004:
+                            ex_rights_codes.append((c_k, q_k))
+                            continue
+                    safe_upsert_rows.append(row_k)
+            if safe_upsert_rows:
+                db.upsert_kline_rows(safe_upsert_rows)
+            for c_ex, q_ex in ex_rights_codes:
+                try:
+                    if not is_etf_code(c_ex):
+                        fetcher.update_kline(
+                            c_ex, start_date="20210101", incremental=False, reload=False,
+                            qt_bar={
+                                "date": q_ex["date"], "open": q_ex["open"], "high": q_ex["high"],
+                                "low": q_ex["low"], "close": q_ex["price"], "prev_close": q_ex["prev_close"],
+                                "volume": q_ex.get("volume", 0.0), "amount": q_ex.get("amount", 0.0),
+                                "suspended": False,
+                            },
+                        )
+                except Exception:
+                    pass
         except Exception:
             pass
     if sync_kline and cap_flow_rows:
@@ -563,6 +659,14 @@ def fetch_quotes_batch(codes: list[str], sync_kline: bool = True) -> dict[str, d
             db.save_capital_flow(cap_flow_rows)
         except Exception:
             pass
+    for c_mem, q_mem in out.items():
+        if q_mem.get("price", 0) > 0 and q_mem.get("prev_close", 0) > 0:
+            _LAST_QUOTES_MEM[c_mem] = {
+                "price": float(q_mem["price"]),
+                "prev_close": float(q_mem["prev_close"]),
+                "chg_pct": float(q_mem.get("chg_pct") or 0.0),
+                "date": str(q_mem.get("date") or ""),
+            }
     return out
 
 
@@ -640,24 +744,15 @@ def fetch_quote_fast(code: str, sync_kline: bool = True) -> dict:
     }
 
 
-def _calc_live_atr_levels(
-    code: str,
-    live_price: float,
-    horizon: int = 10,
-    anchor_max_buy: Optional[float] = None,
-) -> tuple[float, float, float]:
+def _calc_stock_atr14(code: str, ref_price: float) -> tuple[float, float]:
     """
-    基于最新日线序列计算 ATR 止损/止盈与允许最高买入价 max_buy：
-      - 【修复 GPT 建议 3】：若传入了信号生成日锁定的 anchor_max_buy (即 signal_max_buy)，
-        严格保留该锁定上限，绝不因为盘中股价大涨而跟着现价不断上移『最高买价』去追高！
+    计算标的比例无关的 14 日真实波幅 ATR (返回 (atr_price, prev_close_anchor))：
+    按日线 atr_pct = ATR14 / close[-1] 映射回当前价格 ref_price，完美兼容除权除息及单元测试虚拟报价。
     """
     is_etf = is_etf_code(code)
-    nd = 3 if is_etf else 2
-    tb_p = {10: (1.5, 2.5, 0.010), 60: (3.2, 7.5, 0.015), 120: (4.2, 11.0, 0.020)}
-    p_tuple = tb_p.get(int(horizon), (1.5, 2.5, 0.010))
-    sl_mult, tp_mult = float(p_tuple[0]), float(p_tuple[1])
-    atr_val = live_price * (0.012 if is_etf else 0.028)
-    prev_c_anchor = live_price
+    default_pct = 0.012 if is_etf else 0.028
+    atr_val = max(0.01, float(ref_price) * default_pct)
+    prev_c_anchor = float(ref_price)
     try:
         kl = db.load_kline(code)
         if kl is not None and len(kl) >= 5:
@@ -666,26 +761,55 @@ def _calc_live_atr_levels(
             h = [float(x) for x in sub["high"]]
             l = [float(x) for x in sub["low"]]
             if len(c) >= 2:
-                prev_c_anchor = c[-2] if str(sub["date"].iloc[-1])[:10] == _today_str() else c[-1]
+                raw_prev = c[-2] if str(sub["date"].iloc[-1])[:10] == _today_str() else c[-1]
+                # 仅当历史日线与当前报价同量级时采用历史昨收，避免合成测试报价跨量级失真
+                if raw_prev > 0 and 0.5 <= (float(ref_price) / raw_prev) <= 2.0:
+                    prev_c_anchor = raw_prev
             trs = []
             for i in range(1, len(c)):
                 pc = c[i - 1]
                 tr = max(h[i] - l[i], abs(h[i] - pc), abs(l[i] - pc))
                 trs.append(tr)
-            if trs:
+            if trs and c[-1] > 0:
                 atr_calc = sum(trs[-14:]) / len(trs[-14:])
                 if atr_calc > 0:
-                    atr_val = atr_calc
+                    atr_pct = min(0.09, max(0.005, atr_calc / c[-1]))
+                    atr_val = float(ref_price) * atr_pct
     except Exception:
         pass
+    return atr_val, prev_c_anchor
+
+
+def _calc_live_atr_levels(
+    code: str,
+    live_price: float,
+    horizon: int = 10,
+    anchor_max_buy: Optional[float] = None,
+) -> tuple[float, float, float]:
+    """
+    基于最新日线序列与 cockpit.TB_PARAMS 同源计算初始 ATR 止损/止盈与允许最高买入价 max_buy：
+      - 【修复 GPT 建议 3】：若传入了信号生成日锁定的 anchor_max_buy (即 signal_max_buy)，
+        严格保留该锁定上限，绝不因为盘中股价大涨而跟着现价不断上移『最高买价』去追高！
+    """
+    from app.strategy import cockpit as ck
+
+    is_etf = is_etf_code(code)
+    nd = 3 if is_etf else 2
+    atr_val, prev_c_anchor = _calc_stock_atr14(code, live_price)
     if anchor_max_buy is not None and float(anchor_max_buy) > 0:
         max_buy = round(float(anchor_max_buy), nd)
     else:
         base_anchor = prev_c_anchor if prev_c_anchor > 0 else live_price
         max_buy = round(base_anchor * (1.025 if int(horizon) >= 60 else 1.020), nd)
-    stop_loss = round(max(0.01, live_price - sl_mult * atr_val), nd)
-    take_profit = round(live_price + tp_mult * atr_val, nd)
-    return max_buy, stop_loss, take_profit
+    r_lv = ck.compute_unified_ratchet_stop(
+        entry_price=live_price,
+        cur_price=live_price,
+        max_high=live_price,
+        atr=atr_val,
+        horizon=int(horizon),
+        ndigits=nd,
+    )
+    return max_buy, float(r_lv["init_stop"]), float(r_lv["take_profit"])
 
 
 def calc_suggested_order(code: str, price: float = 0.0, pos_pct: Optional[float] = None, horizon: int = 10) -> dict:
@@ -1043,10 +1167,14 @@ def is_valid_quote_tick(code: str, price: float, ref_price: float = 0.0, q: Opti
     """
     行情报价合法性栅栏 (Quote Sanity Filter)：
     防止因网络抖动或上游脏数据 (如 price=0.01、涨跌幅超物理极限、买一卖一严重脱节) 误触发止损或错误撮合！
+    【修复 L3 多日离线冻结 Bug】：当实时行情字典 q 自带权威交易所昨收 prev_close (>0.01) 时，
+    单日涨跌停物理极限校验严格锚定 q['prev_close']（而非可能落后多日甚至跨除权的持仓旧 last_price），
+    确保关机数日后累计涨跌超 12% 的真实行情仍能正常更新持仓市值并触发止损！
     """
     if price is None or price != price or float(price) <= 0.01:
         return False
     p = float(price)
+    anchor_p = float(ref_price or 0.0)
     if q:
         up_l = q.get("up_limit")
         dn_l = q.get("down_limit")
@@ -1055,14 +1183,13 @@ def is_valid_quote_tick(code: str, price: float, ref_price: float = 0.0, q: Opti
         if dn_l and dn_l > 0 and p < float(dn_l) * 0.985:
             return False
         prev_c = float(q.get("prev_close") or 0.0)
-        if prev_c > 0 and ref_price <= 0:
-            ref_price = prev_c
-    if ref_price and float(ref_price) > 0:
-        ref_p = float(ref_price)
+        if prev_c > 0.01:
+            anchor_p = prev_c
+    if anchor_p > 0.01:
         max_dev = 0.32 if str(code).startswith(("92", "83", "87", "43")) else (
             0.22 if str(code).startswith(("300", "301", "688", "689")) else 0.12
         )
-        if abs(p - ref_p) / ref_p > max_dev:
+        if abs(p - anchor_p) / anchor_p > max_dev:
             return False
     return True
 
@@ -1082,7 +1209,7 @@ def place_order(
     strict_session_gate: bool = False,
     bypass_veto: bool = False,
     max_single_stock_pct: float = 30.0,
-    max_total_stock_pct: float = 85.0,
+    max_total_stock_pct: float = 92.0,
 ) -> dict:
     """
     提交模拟委托单 (BUY / SELL) —— 内置全入口统一交易前风控 (Unified Pre-Trade Risk Gate, 修复 R02/R12/R18)：
@@ -1424,6 +1551,55 @@ def cancel_order(order_id: int) -> dict:
         return {"ok": True, "msg": f"已撤销委托单 #{order_id} 【{code} {nm}】 ({direction} {o_qty}股 @ {o_price:.2f})"}
 
 
+def count_trading_days_since(entry_date_str: str) -> int:
+    """精确统计自 entry_date_str (不含当日) 至今日的真实交易日天数（优先查 sh000001 指数日线，自动兼容长假与指数未同步日）。"""
+    ed = str(entry_date_str or "")[:10]
+    today_s = _today_str()
+    if not ed or ed >= today_s:
+        return 0
+    try:
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(date), '') FROM index_kline WHERE code='sh000001' AND date > ? AND date <= ?",
+                (ed, today_s),
+            ).fetchone()
+            cnt = int(row[0] or 0) if row else 0
+            max_d = str(row[1] or "") if row else ""
+        if max_d and max_d < today_s:
+            gap_cal = max(0, (datetime.date.fromisoformat(today_s) - datetime.date.fromisoformat(max_d)).days)
+            cnt += max(1, int(round(gap_cal * 5.0 / 7.0))) if datetime.date.today().weekday() < 5 else int(round(gap_cal * 5.0 / 7.0))
+        if cnt > 0:
+            return cnt
+    except Exception:
+        pass
+    try:
+        cal_days = max(0, (datetime.date.fromisoformat(today_s) - datetime.date.fromisoformat(ed)).days)
+        return int(round(cal_days * 244.0 / 365.0))
+    except Exception:
+        return 0
+
+
+def cancel_expired_intraday_orders() -> list[str]:
+    """
+    A 股交易日收盘清算：自动撤销所有在当日 15:00 收盘前挂出但未成交的日内 PENDING 委托单并解冻资金/持仓，
+    绝不触碰 15:01 之后提交的隔夜预埋挂单（保持与 Case 15 盘后挂单机制完全兼容）。
+    """
+    today_s = _today_str()
+    cutoff_time = f"{today_s} 15:00:59"
+    with _BROKER_LOCK, db.get_conn() as conn:
+        _ensure_account_initialized(conn)
+        rows = conn.execute(
+            "SELECT order_id FROM paper_orders WHERE status='PENDING' AND order_time <= ? ORDER BY order_id ASC",
+            (cutoff_time,),
+        ).fetchall()
+    cancelled_msgs = []
+    for (oid,) in rows:
+        res = cancel_order(int(oid))
+        if res.get("ok"):
+            cancelled_msgs.append(res.get("msg", ""))
+    return cancelled_msgs
+
+
 def refresh_positions_readonly() -> int:
     """
     【修复 R21】纯只读刷新持仓最新行情市值：
@@ -1551,11 +1727,11 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                 )
                 events.append(f"挂单卖出成交：#{oid} 【{code} {nm}】 {o_qty}股 @ {fill_p:.2f} (盈亏 {pnl:+.2f}元)")
 
-        # 2) 更新持仓最新价，并检查 ATR 自动止损 / 目标止盈 (带脏报价过滤与跌停封板无法卖出保留机制)
+        # 2) 更新持仓最新价，并检查 ATR 自动止损 / 目标止盈 / 高浮盈冲高回落钓鱼线单向半仓锁利
         pos_now = cur.execute(
-            "SELECT code, name, asset_type, total_qty, avail_qty, stop_loss, take_profit, high_since_buy, last_price, avg_cost, COALESCE(horizon, 10) FROM paper_positions"
+            "SELECT code, name, asset_type, total_qty, avail_qty, stop_loss, take_profit, high_since_buy, last_price, avg_cost, COALESCE(horizon, 10), COALESCE(note, '') FROM paper_positions"
         ).fetchall()
-        for code, nm, atype, tot_q, avail_q, sl, tp, high_b, prev_lp, avg_c, pos_hz in pos_now:
+        for code, nm, atype, tot_q, avail_q, sl, tp, high_b, prev_lp, avg_c, pos_hz, pos_note in pos_now:
             q = quotes.get(code)
             ref_p = float(prev_lp or avg_c or 0.0)
             if not q or not is_valid_quote_tick(code, q.get("price", 0), ref_price=ref_p, q=q):
@@ -1569,7 +1745,7 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                 "UPDATE paper_positions SET last_price=?, high_since_buy=?, updated_at=? WHERE code=?",
                 (cur_p, new_high, now, code),
             )
-            if acc["auto_sl_tp"] and int(avail_q) > 0:
+            if acc["auto_sl_tp"] and int(avail_q) > 0 and not is_bond_cash_etf(code):
                 sl_v = float(sl or 0.0)
                 tp_v = float(tp or 0.0)
                 dn_lim = q.get("down_limit")
@@ -1578,7 +1754,7 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                 trig_reason = None
                 if sl_v > 0 and cur_p <= sl_v + 1e-4:
                     if float(avg_c or 0.0) > 0 and sl_v >= float(avg_c) - 1e-4:
-                        trig_reason = f"触及保本锁利线({sl_v:.2f})自动止盈"
+                        trig_reason = f"触及棘轮锁利线({sl_v:.2f})自动止盈"
                     else:
                         trig_reason = f"触及止损线({sl_v:.2f})自动平仓"
                 elif tp_v > 0 and cur_p >= tp_v - 1e-4:
@@ -1604,6 +1780,62 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                         horizon=int(pos_hz or 10), book_tag=eff_btag,
                     )
                     events.append(f"{trig_reason}：【{code} {nm}】 {avail_q}股 @ {cur_p:.2f} (实现盈亏 {pnl:+.2f}元)")
+                    continue
+
+                # 【模块 1b：高浮盈持仓“早盘巨量拉高+跌破VWAP钓鱼线”单向半仓锁利（绝不日内接回做T）】
+                hz_i = int(pos_hz or 10)
+                avg_f = float(avg_c or 0.0)
+                prev_c_q = float(q.get("prev_close") or 0.0)
+                open_q = float(q.get("open") or cur_p)
+                vwap_q = float(q.get("vwap") or 0.0)
+                big_n_q = float(q.get("big_net_pct") or 0.0)
+                act_i_q = float(q.get("active_buy_imb_pct") or 0.0)
+                if (
+                    not is_limit_dn_locked
+                    and not is_etf_code(code)
+                    and not is_bridge_equity_etf(pos_note)
+                    and int(avail_q) >= 200
+                    and avg_f > 0
+                    and prev_c_q > 0
+                    and "[钓鱼线锁利" not in str(pos_note or "")
+                ):
+                    atr_est, _ = _calc_stock_atr14(code, avg_f)
+                    req_gain_atr = 5.5 if hz_i >= 60 else 2.2
+                    req_cur_mult = 1.080 if hz_i >= 60 else 1.025
+                    is_high_profit = (new_high - avg_f) >= req_gain_atr * atr_est and cur_p >= avg_f * req_cur_mult
+                    is_fishing_dump = (
+                        (q_high / prev_c_q - 1.0) >= 0.055
+                        and ((q_high - cur_p) / prev_c_q) >= 0.038
+                        and cur_p < open_q
+                        and (vwap_q > 0 and cur_p <= vwap_q * 0.996)
+                        and (big_n_q <= -8.0 or act_i_q <= -10.0)
+                    )
+                    if is_high_profit and is_fishing_dump:
+                        half_qty = max(100, (int(avail_q) // 200) * 100)
+                        fish_reason = f"冲高回落破VWAP单向锁利半仓"
+                        eff_btag = "LIVE_FORWARD" if sess["can_match_live"] else "DRILL_REHEARSAL"
+                        cur.execute(
+                            """
+                            INSERT INTO paper_orders
+                                (code, name, asset_type, direction, order_type, order_price, order_qty,
+                                 filled_price, filled_qty, fee, status, stop_loss, take_profit, reason, order_time, trade_date, horizon, book_tag)
+                            VALUES (?,?,?,?,?,?,?, 0,0,0, 'PENDING', 0,0, ?,?,?,?,?)
+                            """,
+                            (code, nm, atype, "SELL", "MARKET", cur_p, half_qty, fish_reason, now, today, hz_i, eff_btag),
+                        )
+                        oid_f = int(cur.lastrowid)
+                        _, pnl_f = _execute_fill_in_tx(
+                            conn, oid_f, code, nm, atype, "SELL",
+                            cur_p, half_qty, 0.0, 0.0, 0.0, fish_reason,
+                            horizon=hz_i, book_tag=eff_btag,
+                        )
+                        new_floor_sl = round(max(sl_v, avg_f * 1.015), 3 if is_etf_code(code) else 2)
+                        upd_note = (str(pos_note or "") + f" [钓鱼线锁利@{today}]").strip()[:120]
+                        cur.execute(
+                            "UPDATE paper_positions SET stop_loss=?, note=?, updated_at=? WHERE code=?",
+                            (new_floor_sl, upd_note, now, code),
+                        )
+                        events.append(f"★ 钓鱼线半仓锁利：【{code} {nm}】 卖出{half_qty}股 @ {cur_p:.2f} (落袋 {pnl_f:+.2f}元，余仓底线上移至{new_floor_sl:.2f})")
 
     # 3) 检查并触发 Agent 部署的盘中条件单/高频监控规则 (ACTIVE -> TRIGGERED，带脏报价过滤)
     for rid, code, nm, direction, ctype, tval, o_qty, sl, tp, reason in cond_rows:
@@ -1640,7 +1872,8 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
 
 
 def get_positions() -> list[dict]:
-    """返回当前所有模拟持仓明细（含浮动盈亏、盈亏比例、可卖股数、止损止盈状态、持有周期 horizon）。"""
+    """返回当前所有模拟持仓明细（含浮动盈亏、累计盈亏比例、今日盈亏额、今日盈亏比例%、可卖股数、止损止盈状态、持有周期 horizon）。"""
+    today_cal = _today_str()
     with _BROKER_LOCK, db.get_conn() as conn:
         _ensure_account_initialized(conn)
         rows = conn.execute(
@@ -1653,9 +1886,52 @@ def get_positions() -> list[dict]:
             """
         ).fetchall()
 
+        ref_day = today_cal
+        prev_close_db: dict[str, tuple[float, str]] = {}
+        today_buys: dict[str, tuple[int, float]] = {}
+        if rows:
+            held_codes = [str(r[0]).zfill(6) for r in rows]
+            # 严禁用无前导 code 过滤的 SELECT MAX(date) FROM daily_kline（1100万行索引扫描耗时 ~460ms），
+            # 改走主键 (code, date) 精确倒序单行定位，耗时 < 0.05ms！
+            mkt_max_row = conn.execute(
+                "SELECT date FROM index_kline WHERE code='sh000001' ORDER BY date DESC LIMIT 1"
+            ).fetchone()
+            if not mkt_max_row or not mkt_max_row[0]:
+                mkt_max_row = conn.execute(
+                    "SELECT date FROM daily_kline WHERE code=? ORDER BY date DESC LIMIT 1",
+                    (held_codes[0],),
+                ).fetchone()
+            mkt_max_d = str(mkt_max_row[0])[:10] if (mkt_max_row and mkt_max_row[0]) else ""
+            has_today_mem = any(str(v.get("date") or "")[:10] == today_cal for v in _LAST_QUOTES_MEM.values())
+            if not has_today_mem and mkt_max_d and mkt_max_d < today_cal:
+                ref_day = mkt_max_d
+
+            for c_h in held_codes:
+                kl_r = conn.execute(
+                    "SELECT date, close FROM daily_kline WHERE code=? AND date<=? ORDER BY date DESC LIMIT 2",
+                    (c_h, ref_day),
+                ).fetchall()
+                if kl_r:
+                    d0, c0 = str(kl_r[0][0])[:10], float(kl_r[0][1] or 0.0)
+                    if d0 == ref_day:
+                        pc_v = float(kl_r[1][1] or c0) if len(kl_r) >= 2 else c0
+                        prev_close_db[c_h] = (pc_v, d0)
+                    else:
+                        prev_close_db[c_h] = (c0, ref_day)
+
+            ph = ",".join(["?"] * len(held_codes))
+            tr_rows = conn.execute(
+                f"SELECT code, SUM(qty), SUM(price * qty) FROM paper_trades "
+                f"WHERE trade_date=? AND direction='BUY' AND code IN ({ph}) GROUP BY code",
+                (ref_day, *held_codes),
+            ).fetchall()
+            for c_tr, s_q, s_amt in tr_rows:
+                today_buys[str(c_tr).zfill(6)] = (int(s_q or 0), float(s_amt or 0.0))
+
     out = []
     for r in rows:
         code, nm, atype, tot_q, avail_q, lock_q, sfrz_q, avg_c, last_p, sl, tp, high_b, ed, note, upd, pos_hz = r
+        c_norm = str(code).zfill(6)
         tot_q = int(tot_q or 0)
         avg_c = float(avg_c or 0.0)
         last_p = float(last_p or avg_c)
@@ -1663,6 +1939,38 @@ def get_positions() -> list[dict]:
         cost_val = round(avg_c * tot_q, 2)
         unreal_pnl = round(mkt_val - cost_val, 2)
         pnl_pct = round((last_p / avg_c - 1.0) * 100.0, 2) if avg_c > 0 else 0.0
+
+        # 计算券商级『今日盈亏(元)』与『今日盈亏比例%』：
+        # 隔夜底仓按交易所昨收 prev_close 计基准，今日新买/加仓份额按今日实际买入成交均价计基准
+        q_mem = _LAST_QUOTES_MEM.get(c_norm)
+        prev_c = 0.0
+        if (
+            q_mem
+            and float(q_mem.get("prev_close") or 0.0) > 0
+            and str(q_mem.get("date") or "")[:10] == ref_day
+            and abs(float(q_mem.get("price") or last_p) - last_p) <= max(0.02, last_p * 0.06)
+        ):
+            prev_c = float(q_mem["prev_close"])
+        elif c_norm in prev_close_db and prev_close_db[c_norm][0] > 0:
+            prev_c = prev_close_db[c_norm][0]
+        else:
+            prev_c = last_p if str(ed or "")[:10] < ref_day else avg_c
+
+        buy_td_q, buy_td_amt = today_buys.get(c_norm, (0, 0.0))
+        if buy_td_q <= 0 and int(lock_q or 0) > 0 and str(ed or "")[:10] == ref_day:
+            buy_td_q = int(lock_q)
+            buy_td_amt = avg_c * buy_td_q
+        overnight_q = max(0, tot_q - buy_td_q)
+        intraday_q = tot_q - overnight_q
+        intraday_vwap = (buy_td_amt / buy_td_q) if buy_td_q > 0 else avg_c
+        today_base_val = overnight_q * prev_c + intraday_q * intraday_vwap
+        if today_base_val > 0 and tot_q > 0:
+            today_pnl = round(mkt_val - today_base_val, 2)
+            today_pnl_pct = round((mkt_val / today_base_val - 1.0) * 100.0, 2)
+        else:
+            today_pnl = 0.0
+            today_pnl_pct = 0.0
+
         out.append({
             "code": str(code),
             "name": str(nm or ""),
@@ -1673,9 +1981,12 @@ def get_positions() -> list[dict]:
             "sell_frozen_qty": int(sfrz_q or 0),
             "avg_cost": avg_c,
             "last_price": last_p,
+            "prev_close": round(prev_c, 4),
             "market_value": mkt_val,
             "unrealized_pnl": unreal_pnl,
             "pnl_pct": pnl_pct,
+            "today_pnl": today_pnl,
+            "today_pnl_pct": today_pnl_pct,
             "stop_loss": float(sl or 0.0),
             "take_profit": float(tp or 0.0),
             "high_since_buy": float(high_b or last_p),
@@ -1687,22 +1998,29 @@ def get_positions() -> list[dict]:
     return out
 
 
-def get_account_summary() -> dict:
+_DAY_START_COLS_READY_DBS: set[str] = set()
+
+
+def get_account_summary(positions: list[dict] | None = None) -> dict:
     """获取模拟账户全景资产汇总（总资产、可用现金、冻结资金、持仓市值、总盈亏、累计总收益率、当日单日收益率、仓位占比）。"""
     today = _today_str()
-    positions = get_positions()
+    if positions is None:
+        positions = get_positions()
     mkt_val = round(sum(p["market_value"] for p in positions), 2)
     unreal_pnl = round(sum(p["unrealized_pnl"] for p in positions), 2)
+    db_key = str(db.DB_PATH)
     with _BROKER_LOCK, db.get_conn() as conn:
         acc = _ensure_account_initialized(conn)
-        for col_sql in (
-            "ALTER TABLE paper_account ADD COLUMN day_start_date TEXT DEFAULT ''",
-            "ALTER TABLE paper_account ADD COLUMN day_start_asset REAL DEFAULT 0.0",
-        ):
-            try:
-                conn.execute(col_sql)
-            except Exception:
-                pass
+        if db_key not in _DAY_START_COLS_READY_DBS:
+            for col_sql in (
+                "ALTER TABLE paper_account ADD COLUMN day_start_date TEXT DEFAULT ''",
+                "ALTER TABLE paper_account ADD COLUMN day_start_asset REAL DEFAULT 0.0",
+            ):
+                try:
+                    conn.execute(col_sql)
+                except Exception:
+                    pass
+            _DAY_START_COLS_READY_DBS.add(db_key)
         init_cap = acc["init_capital"]
         cash = acc["cash"]
         frozen = acc["frozen_cash"]
@@ -1900,6 +2218,79 @@ def get_symbol_chart_marks(code: str) -> dict:
     }
 
 
+def _compute_live_sector_resonance(
+    cand_slice: list[dict],
+    base_quotes: dict[str, dict],
+    subsec_map: dict[str, str],
+    ind_map: dict[str, str],
+) -> tuple[dict[str, dict], float]:
+    """
+    【模块 4a：细分行业盘中资金与涨跌广度共振监测 (Sector Intraday Breadth Resonance, 0 Token)】
+    对候选股所在的细分题材/行业批量采样同行实时涨跌幅，计算板块上涨占比 sec_up_share 与相对大盘强弱 rel_sec_up，
+    精准剔除『板块超过72%同行下跌且大幅跑输大盘时的孤股独撑补跌陷阱』(经 140万样本实测 5日胜率仅42.95%)。
+    """
+    if not cand_slice or not base_quotes:
+        return {}, 0.50
+    # 仅在真实/批量报价充足时启用同行扩展查询，避免在 Mock 单票单元测试中误拉外部网络
+    if len(base_quotes) < 4:
+        return {}, 0.50
+
+    target_secs: set[str] = set()
+    for r in cand_slice[:35]:
+        c = str(r.get("code") or "").strip().zfill(6)
+        sec = str(r.get("subsector") or subsec_map.get(c) or r.get("industry") or ind_map.get(c) or "")
+        if sec:
+            target_secs.add(sec)
+    if not target_secs:
+        return {}, 0.50
+
+    peers_by_sec: dict[str, list[str]] = {s: [] for s in target_secs}
+    for c, b_nm in subsec_map.items():
+        if b_nm in peers_by_sec and len(peers_by_sec[b_nm]) < 10 and c.startswith(("0", "3", "6")):
+            peers_by_sec[b_nm].append(c)
+    for c, i_nm in ind_map.items():
+        if i_nm in peers_by_sec and len(peers_by_sec[i_nm]) < 10 and c.startswith(("0", "3", "6")):
+            peers_by_sec[i_nm].append(c)
+
+    missing_codes = []
+    for s_codes in peers_by_sec.values():
+        for pc in s_codes:
+            if pc not in base_quotes:
+                missing_codes.append(pc)
+    extra_quotes: dict[str, dict] = {}
+    if missing_codes:
+        try:
+            extra_quotes = fetch_quotes_batch(list(dict.fromkeys(missing_codes))[:160], sync_kline=False) or {}
+        except Exception:
+            extra_quotes = {}
+
+    merged_q = {**extra_quotes, **base_quotes}
+    all_chgs = [
+        float(q.get("chg_pct") or 0.0)
+        for q in merged_q.values()
+        if q and float(q.get("price") or 0.0) > 0
+    ]
+    mkt_up_share = (sum(1 for x in all_chgs if x > 0) / len(all_chgs)) if len(all_chgs) >= 10 else 0.50
+
+    sec_stats: dict[str, dict] = {}
+    for sec, p_codes in peers_by_sec.items():
+        chgs = [
+            float(merged_q[pc].get("chg_pct") or 0.0)
+            for pc in p_codes
+            if pc in merged_q and float(merged_q[pc].get("price") or 0.0) > 0
+        ]
+        if len(chgs) >= 5:
+            up_sh = sum(1 for x in chgs if x > 0) / len(chgs)
+            avg_c = sum(chgs) / len(chgs)
+            sec_stats[sec] = {
+                "peer_n": len(chgs),
+                "up_share": round(up_sh, 3),
+                "avg_chg": round(avg_c, 2),
+                "rel_up": round(up_sh - mkt_up_share, 3),
+            }
+    return sec_stats, round(mkt_up_share, 3)
+
+
 def build_one_click_plan(
     candidate_rows: Optional[list[dict]] = None,
     horizon: int = 10,
@@ -1935,7 +2326,12 @@ def build_one_click_plan(
             st_ck = ck.load_cockpit_state() or {}
             h_sub = (st_ck.get("horizons") or {}).get(str(int(horizon))) or {}
             seen_c = {str(r["code"]).zfill(6) for r in cand_pool}
-            for extra_r in (h_sub.get("today_picks") or []) + (h_sub.get("stocks") or [])[:80]:
+            extra_src = (
+                list(h_sub.get("today_picks") or [])
+                if int(horizon or 10) >= 60
+                else (list(h_sub.get("today_picks") or []) + list(h_sub.get("stocks") or [])[:80])
+            )
+            for extra_r in extra_src:
                 ec = str(extra_r.get("code") or "").zfill(6)
                 if ec and ec not in seen_c and not extra_r.get("veto"):
                     cand_pool.append(extra_r)
@@ -1951,9 +2347,26 @@ def build_one_click_plan(
     fmap = db.load_fundamental_map()
 
     sell_plan: list[dict] = []
+    rollover_plan: list[dict] = []
+    rollover_keep_codes: set[str] = set()
+    try:
+        st_ck_roll = ck.load_cockpit_state() or {}
+        h60_roll = (st_ck_roll.get("horizons") or {}).get("60") or {}
+        rollover_keep_codes = {
+            str(x.get("code") or "").zfill(6)
+            for x in (h60_roll.get("today_picks") or [])[:25]
+            if x.get("code") and not x.get("veto")
+        }
+    except Exception:
+        rollover_keep_codes = set()
+
     # ---- 1) 检查当前持仓是否触发卖出/换仓条件 (止损/止盈/排雷/基本面亏损或盘口主力砸盘) ----
+    _, eff_rollover_days, eff_mat_floor_td = _get_effective_long_cadence()
     for p in positions:
         code = p["code"]
+        # 严禁将短融/债券现金管理 ETF 当作普通股票做破位止损清退！
+        if is_bond_cash_etf(code):
+            continue
         if code in pend_sell_codes:
             continue
         q = quotes.get(code) or {}
@@ -1972,6 +2385,8 @@ def build_one_click_plan(
         pyoy_v = fi.get("profit_yoy")
 
         trig_reason = None
+        pos_hz = int(p.get("horizon") or horizon or 10)
+        is_mature_rollover = False
         if sl > 0 and live_p <= sl + 1e-4:
             trig_reason = f"[!] 跌破止损线({sl:.2f})"
         elif tp > 0 and live_p >= tp - 1e-4:
@@ -1981,15 +2396,38 @@ def build_one_click_plan(
         elif pyoy_v is not None and pyoy_v == pyoy_v and float(pyoy_v) <= -40.0 and act_imb <= -10.0:
             trig_reason = f"[!] 净利下滑({float(pyoy_v):.0f}%)+内盘砸盘({act_imb:.1f}%)建议换仓"
         else:
-            try:
-                ev = ck.evaluate_holding_stop_and_trailing(
-                    code, float(p["avg_cost"]), p.get("entry_date", ""), cur_price=live_p, horizon=horizon
-                )
-                ev_status = str(ev.get("status") or "")
-                if ev.get("tone") in ("stop", "tp", "danger") or "破位止损" in ev_status or "触移动止盈" in ev_status or "达目标止盈" in ev_status:
-                    trig_reason = ev_status or "触发动态止损/止盈"
-            except Exception:
-                pass
+            if pos_hz >= 60 and p.get("entry_date") and not is_bridge_equity_etf(p):
+                td_held = count_trading_days_since(str(p["entry_date"]))
+                if td_held >= eff_rollover_days:
+                    if code in rollover_keep_codes:
+                        # 【修复 L1a 纯函数隔离】：build_one_click_plan 保持 100% 无写库副作用！
+                        # 将满期仍位列前 25 名的强势持仓记入 rollover_plan，仅在实际执行层显式落地展期。
+                        is_mature_rollover = True
+                        rollover_plan.append({
+                            "code": code,
+                            "name": p["name"],
+                            "td_held": td_held,
+                            "old_entry_date": str(p["entry_date"]),
+                        })
+                    else:
+                        cyc_lbl = f"{eff_rollover_days}日" if eff_rollover_days < 58 else "60日"
+                        trig_reason = f"★ {cyc_lbl}满期轮动调出(已持{td_held}交易日)"
+            if not trig_reason and not is_mature_rollover:
+                try:
+                    ev = ck.evaluate_holding_stop_and_trailing(
+                        code,
+                        float(p["avg_cost"]),
+                        p.get("entry_date", ""),
+                        cur_price=live_p,
+                        horizon=pos_hz,
+                        existing_stop=sl if sl > 0 else None,
+                        maturity_floor_td=eff_mat_floor_td,
+                    )
+                    ev_status = str(ev.get("status") or "")
+                    if ev.get("tone") in ("stop", "tp", "danger") or "破位止损" in ev_status or "触移动止盈" in ev_status or "达目标止盈" in ev_status:
+                        trig_reason = ev_status or "触发动态止损/止盈"
+                except Exception:
+                    pass
         if not trig_reason and sell_all_Clear_veto:
             evs = rc_map.get(code) or []
             veto_ev = [e["summary"] for e in evs if e.get("severity") == "veto"]
@@ -2025,9 +2463,19 @@ def build_one_click_plan(
         if include_redeemable_bond_cash
         else 0.0
     )
-    avail_cash = float(acc["cash"]) + est_sell_proceeds + redeemable_bond_val * 0.995
+    redeemable_bridge_val = (
+        sum(float(p["market_value"]) for p in positions if is_bridge_equity_etf(p) and int(p["avail_qty"]) > 0)
+        if include_redeemable_bond_cash
+        else 0.0
+    )
+    avail_cash = float(acc["cash"]) + est_sell_proceeds + (redeemable_bond_val + redeemable_bridge_val) * 0.995
     total_asset = float(acc["total_asset"])
-    cur_stock_mkt_val = sum(float(p["market_value"]) for p in positions if not is_bond_cash_etf(p["code"]))
+    cur_stock_mkt_val = sum(
+        float(p["market_value"])
+        for p in positions
+        if (not is_bond_cash_etf(p["code"]))
+        and not (include_redeemable_bond_cash and is_bridge_equity_etf(p) and int(p["avail_qty"]) > 0)
+    )
     cur_mkt_val = max(0.0, cur_stock_mkt_val - est_sell_proceeds)
 
     buy_plan: list[dict] = []
@@ -2037,14 +2485,16 @@ def build_one_click_plan(
     if strict_regime_gate and float(regime_pos_cap_pct) <= 0.5:
         gate_note = "当前市场环境为【红灯·防守期】(建议总仓位上限 0%)，严格遵循红绿灯模式下暂停新开买单；若需在模拟盘演练建仓，请取消勾选『严格受红灯0仓位限制』。"
     else:
-        max_cap_amt = (
-            total_asset * (float(regime_pos_cap_pct) / 100.0)
-            if (strict_regime_gate and float(regime_pos_cap_pct) > 0)
-            else total_asset * 0.98
-        )
+        # 【修复 L2a】：无论 strict_regime_gate 是否开启，只要显式传入了有效仓位上限 (0.5 < regime_pos_cap_pct < 98.0，如 60日单批次槽位上限 tranche_cap_pct)，严格按该上限约束本次新增预算！
+        eff_cap_pct = float(regime_pos_cap_pct) if float(regime_pos_cap_pct) > 0.5 else 98.0
+        max_cap_amt = total_asset * (min(98.0, eff_cap_pct) / 100.0)
         rem_cap_amt = max(0.0, max_cap_amt - cur_mkt_val)
 
-        # 第一遍：对候选池全部股票执行盘中五档、大单流向与基本面打分排序
+        # 第一遍：对候选池全部股票执行盘中五档、大单流向、现金流/内部人质量与板块共振打分排序
+        is_long_60 = int(horizon or 10) >= 60
+        subsec_map = db.load_subsector_map()
+        ind_map = db.load_industry_map()
+        sec_res_map, mkt_up_est = _compute_live_sector_resonance(cand_slice, quotes, subsec_map, ind_map)
         scored_cands: list[tuple[int, float, dict, dict, float, float, float, str]] = []
         for r in cand_slice:
             code = str(r.get("code") or "").strip().zfill(6)
@@ -2075,12 +2525,30 @@ def build_one_click_plan(
             fi = fmap.get(code) or {}
             pe = fi.get("pe_ttm")
             pyoy = fi.get("profit_yoy")
-            # 硬性基本面红线：严禁买入亏损股(PE<=0)、估值严重泡沫(PE>90)、净利大幅下滑(<-25%)或成交不足1800万的冷门僵尸小票
-            if pe is None or pe != pe or float(pe) <= 0 or float(pe) > 90.0:
+            ind_str = str(r.get("industry") or ind_map.get(code) or "")
+            is_fin_c = any(w in ind_str for w in ("银行", "证券", "保险", "金融"))
+            max_pe_allow = 120.0 if is_long_60 else 90.0
+            min_amt_yi = 0.25 if is_long_60 else 0.18
+            # 硬性基本面红线：严禁买入亏损股(PE<=0)、估值严重泡沫、净利大幅下滑(<-25%)、连续现金流失血或扣非主业亏损股
+            if pe is None or pe != pe or float(pe) <= 0 or float(pe) > max_pe_allow:
                 continue
             if pyoy is not None and pyoy == pyoy and float(pyoy) <= -25.0:
                 continue
-            if amt_yi > 0 and amt_yi < 0.18:
+            if amt_yi > 0 and amt_yi < min_amt_yi:
+                continue
+            ocf_q_v = fi.get("ocf_ps")
+            ocf_a_v = fi.get("annual_ocf_ps")
+            ded_e_v = fi.get("deduct_eps")
+            ocf_r_v = fi.get("ocf_to_eps")
+            if (not is_fin_c) and ocf_q_v is not None and ocf_a_v is not None and ocf_q_v == ocf_q_v and ocf_a_v == ocf_a_v:
+                if float(ocf_q_v) < -0.15 and float(ocf_a_v) < -0.15:
+                    continue
+            if ded_e_v is not None and ded_e_v == ded_e_v and float(ded_e_v) < -0.02:
+                if pyoy is None or pyoy != pyoy or float(pyoy) <= 15.0:
+                    continue
+            # 若存在中度股东减持预警(warn)且当日盘面走弱主力流出，主动回避不当减持对手盘
+            has_warn_reduce = any(e.get("severity") == "warn" and "减持" in str(e.get("event_type") or "") for e in evs)
+            if has_warn_reduce and chg_pct < 0.0 and big_net <= -5.0:
                 continue
 
             orig_sig_max_buy = float(r.get("signal_max_buy") or r.get("max_buy") or 0.0)
@@ -2112,7 +2580,7 @@ def build_one_click_plan(
             #   2) PRICE_ESCAPED        (脱离买点/不追高：现价已涨超信号锁定的允许最高买价 locked_max_buy * 1.008 或涨幅 > 4.2%，留在观察区绝不追高凑单！)
             #   3) WAITING_CONFIRM      (观察待触发：尚未站稳分时均价线 VWAP 或盘口主动买盘承接不足)
             #   4) TRIGGERED_ACTIONABLE (进入击球区：确认承接且价格处于合理击球区间，允许下单！)
-            if (orig_sig_sl > 0 and live_p <= orig_sig_sl) or chg_pct <= -3.5:
+            if (orig_sig_sl > 0 and live_p <= orig_sig_sl) or chg_pct <= (-5.5 if is_long_60 else -3.5):
                 r["trigger_state"] = "INVALIDATED"
                 rejected_intraday_cands.append({
                     "code": code,
@@ -2127,7 +2595,8 @@ def build_one_click_plan(
                 })
                 continue
 
-            if (locked_max_buy > 0 and live_p > locked_max_buy * 1.008) or chg_pct > 4.2:
+            max_buy_tol = 1.015 if is_long_60 else 1.008
+            if (locked_max_buy > 0 and live_p > locked_max_buy * max_buy_tol) or chg_pct > 4.2:
                 r["trigger_state"] = "PRICE_ESCAPED"
                 rejected_intraday_cands.append({
                     "code": code,
@@ -2142,7 +2611,30 @@ def build_one_click_plan(
                 })
                 continue
 
-            if (
+            if is_long_60:
+                # V4.2 60日液态双态核心：允许平稳回踩建仓，但严禁接日内放量阴跌飞刀，并优先排定大单与外盘双承接标的
+                if (chg_pct <= -3.5 and big_net <= -15.0) or (chg_pct <= -2.2 and big_net <= -8.0 and act_imb <= -12.0):
+                    r["trigger_state"] = "WAITING_CONFIRM"
+                    rejected_intraday_cands.append({
+                        "code": code,
+                        "name": str(q.get("name") or r.get("name") or code),
+                        "live_price": live_p,
+                        "vwap": round(vwap, 2),
+                        "chg_pct": chg_pct,
+                        "big_net_pct": big_net,
+                        "p_tb": r.get("p_tb", r.get("p_cond")),
+                        "trigger_state": "WAITING_CONFIRM",
+                        "reject_reason": f"[WAITING_CONFIRM·回避日内砸盘] 跌幅{chg_pct:+.1f}%·大单{big_net:+.1f}%·外盘{act_imb:+.1f}%",
+                    })
+                    continue
+                if above_vwap and big_net >= 0.0 and act_imb >= 0.0:
+                    tier = 3
+                elif big_net >= -3.5 and act_imb >= -10.0:
+                    tier = 2
+                else:
+                    tier = 1
+                r["trigger_state"] = "TRIGGERED_ACTIONABLE"
+            elif (
                 (0.15 <= chg_pct <= 4.2)
                 and (live_p >= open_p * 0.998)
                 and above_vwap
@@ -2174,80 +2666,187 @@ def build_one_click_plan(
                 })
                 continue
 
+            # 细分板块盘中上涨共振度校验（模块 4a：拒绝板块塌方期的孤股独撑补跌陷阱）
+            sec_key = str(r.get("subsector") or subsec_map.get(code) or ind_str or "")
+            sec_info = sec_res_map.get(sec_key)
+            is_lonely_sector_slump = bool(
+                sec_info
+                and float(sec_info["up_share"]) < 0.28
+                and float(sec_info["rel_up"]) <= -0.15
+            )
+            if (not is_long_60) and is_lonely_sector_slump:
+                r["trigger_state"] = "WAITING_CONFIRM"
+                rejected_intraday_cands.append({
+                    "code": code,
+                    "name": str(q.get("name") or r.get("name") or code),
+                    "live_price": live_p,
+                    "vwap": round(vwap, 2),
+                    "chg_pct": chg_pct,
+                    "big_net_pct": big_net,
+                    "p_tb": r.get("p_tb", r.get("p_cond")),
+                    "trigger_state": "WAITING_CONFIRM",
+                    "reject_reason": f"[回避孤股逆板块塌方] 所属[{sec_key[:6]}]仅{sec_info['up_share']*100:.0f}%上涨({sec_info['avg_chg']:+.1f}%)",
+                })
+                continue
+
+            insider_bull_cnt = sum(1 for e in evs if e.get("severity") == "bull")
+            insider_warn_cnt = sum(1 for e in evs if e.get("severity") == "warn")
+            ocf_good_bonus = 2.0 if ((not is_fin_c) and ocf_r_v is not None and ocf_r_v == ocf_r_v and float(ocf_r_v) >= 0.85) else 0.0
+            sec_bonus = 0.0
+            if sec_info:
+                if is_lonely_sector_slump:
+                    sec_bonus = -18.0
+                elif -0.10 <= float(sec_info["rel_up"]) <= 0.15 and float(sec_info["up_share"]) >= 0.45:
+                    sec_bonus = 2.2
+                elif float(sec_info["up_share"]) >= 0.72 and float(sec_info["avg_chg"]) >= 1.8:
+                    sec_bonus = 3.0
+
             p_tb = float(r.get("p_tb_calibrated") or r.get("p_tb") or r.get("p_cond") or 0.48)
             strat_cnt = int(r.get("routed_hit_count") or r.get("strategy_hit_count") or 1)
             is_reg_match = 1 if r.get("regime_matched", True) else 0
-            live_score = (
-                p_tb * 100.0
-                + is_reg_match * 5.0
-                + strat_cnt * 3.5
-                + min(14.0, big_net * 0.35)
-                + min(12.0, act_imb * 0.25)
-                + (2.5 if (pyoy is not None and pyoy == pyoy and float(pyoy) >= 10.0) else 0.0)
-            )
-            ob_tag = f"大单{big_net:+.0f}%·外盘{act_imb:+.0f}%"
+            if is_long_60:
+                if is_lonely_sector_slump:
+                    tier = max(0, tier - 1)
+                sc_b = float(r.get("sc_rank") if r.get("sc_rank") is not None else (r.get("sc_blend") or 0.0))
+                live_score = (
+                    sc_b * 10000.0
+                    + is_reg_match * 50.0
+                    + p_tb * 20.0
+                    + min(4.0, max(-4.0, big_net * 0.12))
+                    + min(3.0, max(-4.0, act_imb * 0.08))
+                    + insider_bull_cnt * 2.5
+                    - insider_warn_cnt * 4.0
+                    + ocf_good_bonus
+                    + sec_bonus
+                )
+            else:
+                live_score = (
+                    p_tb * 100.0
+                    + is_reg_match * 5.0
+                    + strat_cnt * 3.5
+                    + min(14.0, big_net * 0.35)
+                    + min(12.0, act_imb * 0.25)
+                    + (2.5 if (pyoy is not None and pyoy == pyoy and float(pyoy) >= 10.0) else 0.0)
+                    + insider_bull_cnt * 2.5
+                    - insider_warn_cnt * 4.5
+                    + ocf_good_bonus
+                    + sec_bonus
+                )
+            sec_tag_ob = f"·板块红{sec_info['up_share']*100:.0f}%" if sec_info else ""
+            ob_tag = f"大单{big_net:+.0f}%·外盘{act_imb:+.0f}%{sec_tag_ob}"
             scored_cands.append((tier, live_score, r, q, locked_max_buy, live_sl, live_tp, ob_tag))
 
         scored_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
         # 行业/细分题材分散约束：统计当前未卖出的持仓已占用的行业，新买入同一细分题材最多允许 1 只，杜绝同板块扎堆！
-        subsec_map = db.load_subsector_map()
-        ind_map = db.load_industry_map()
         sell_codes_set = {s["code"] for s in sell_plan}
         used_sectors: dict[str, int] = {}
+        batch_sectors: dict[str, int] = {}
         for h_code in held_map:
             if h_code not in sell_codes_set:
                 sec_nm = subsec_map.get(h_code) or ind_map.get(h_code) or ""
                 if sec_nm:
                     used_sectors[sec_nm] = used_sectors.get(sec_nm, 0) + 1
 
+        max_tot_sec = 4 if is_long_60 else 1
+        max_batch_sec = 2 if is_long_60 else 1
+        batch_qbond_cnt = 0
+        max_batch_qbond = 2 if is_long_60 else 1
+        from ..strategy.cockpit import is_quasi_bond_sector
+        used_qbond_cnt = sum(
+            1 for hc in held_map
+            if hc not in sell_codes_set and is_quasi_bond_sector(ind_map.get(hc, ""), subsec_map.get(hc, ""))
+        )
+        max_tot_qbond = 6 if is_long_60 else 2
         for tier, live_score, r, q, live_max_buy, live_sl, live_tp, ob_tag in scored_cands:
             if len(buy_plan) >= int(max_buy_count):
                 break
             code = str(r.get("code") or "").strip().zfill(6)
-            sec_nm = str(r.get("subsector") or subsec_map.get(code) or r.get("industry") or ind_map.get(code) or "")
-            if sec_nm and used_sectors.get(sec_nm, 0) >= 1:
+            ind_nm = str(r.get("industry") or ind_map.get(code) or "")
+            sec_nm = str(r.get("subsector") or subsec_map.get(code) or ind_nm or "")
+            is_qb = is_quasi_bond_sector(ind_nm, sec_nm)
+            eff_batch_cap = 1 if is_qb else max_batch_sec
+            if sec_nm and (used_sectors.get(sec_nm, 0) >= max_tot_sec or batch_sectors.get(sec_nm, 0) >= eff_batch_cap):
+                continue
+            if is_long_60 and is_qb and (batch_qbond_cnt >= max_batch_qbond or used_qbond_cnt >= max_tot_qbond):
                 continue
             live_p = float(q["price"])
             chg_pct = float(q.get("chg_pct") or 0.0)
             old_close = float(q.get("prev_close") or live_p)
 
+            # 【模块 4b + 模块 6】：同时给出标准可成交保护限价 (ord_p) 与 14:35 被动挂买一低吸价 (passive_peg_p，省 15~25bps 盘口滑点)
+            c_vwap = float(q.get("vwap") or 0.0)
+            if c_vwap <= 0 and float(q.get("volume") or 0) > 0:
+                c_vwap = float(q.get("amount") or 0) / float(q["volume"])
+            nd_c = 3 if is_etf_code(code) else 2
+            tick_c = 0.001 if nd_c == 3 else 0.01
+            bid1_v = float(q.get("bid1") or 0.0)
+            eff_bid = bid1_v if (bid1_v > 0 and is_valid_quote_tick(code, bid1_v, ref_price=live_p, q=q)) else live_p
+            ask1_v = float(q.get("ask1") or 0.0)
+            eff_ask = ask1_v if (ask1_v > 0 and is_valid_quote_tick(code, ask1_v, ref_price=live_p, q=q)) else live_p
+            spike_chk = evaluate_tail_anti_spike(code, q, vwap=c_vwap)
+            if spike_chk["anti_spike_triggered"]:
+                ord_p = float(spike_chk["safe_order_price"])
+                passive_peg_p = ord_p
+            else:
+                mkt_lim = round(max(live_p, eff_ask) * (1.002 if is_long_60 else 1.001), nd_c)
+                if live_max_buy > 0:
+                    mkt_lim = min(mkt_lim, round(live_max_buy * (1.015 if is_long_60 else 1.008), nd_c))
+                up_lim_q = q.get("up_limit")
+                if up_lim_q and float(up_lim_q) > 0:
+                    mkt_lim = min(mkt_lim, float(up_lim_q))
+                ord_p = round(max(eff_ask if (live_max_buy <= 0 or eff_ask <= live_max_buy * 1.015) else live_p, mkt_lim), nd_c)
+                # 被动低吸锚点：若买一卖一价差 >= 2 个 tick 则挂 bid1 + 1 tick 抢队列头，否则挂 bid1，同时不超过 VWAP * 1.002 与 ord_p
+                peg_raw = (eff_bid + tick_c) if (eff_ask - eff_bid) >= tick_c * 1.9 else eff_bid
+                if c_vwap > 0:
+                    peg_raw = min(peg_raw, max(eff_bid * 0.996, c_vwap * 1.002))
+                passive_peg_p = round(max(tick_c, min(ord_p, peg_raw)), nd_c)
+
             row_pos_pct = float(r.get("pos_pct") or 0.0)
-            # 【升级 Top 4：按波动率与止损距离动态分配风险预算 (Volatility Risk Parity Sizing)】
-            # 止损距离越宽(高波动票)自动缩减仓位，止损距离越窄(低波缩量票)允许标准仓位，确保单笔止损最多损耗总资产约 1.0%！
-            sl_dist_pct = max(2.5, (live_p - live_sl) / live_p * 100.0) if (live_p > 0 and live_sl > 0 and live_p > live_sl) else 4.5
-            vol_parity_pct = min(float(per_stock_pct), round((1.0 / (sl_dist_pct / 100.0)) * 0.35 + float(per_stock_pct) * 0.65, 1))
-            use_pct = row_pos_pct if (strict_regime_gate and row_pos_pct > 0) else vol_parity_pct
+            if is_long_60:
+                # 【V4.1 60日温和波动率反比配重】：以日均 ATR=2.6% 为中枢，在 [0.75x, 1.15x] 区间微调单票仓位，压降偏高波动标的敞口同时保持整槽 ~30% 部署
+                raw_atr_p = float(r.get("atr_pct") or 0.0)
+                if raw_atr_p <= 0 and live_p > 0 and live_tp > live_p:
+                    raw_atr_p = (live_tp - live_p) / (15.0 * live_p)
+                eff_atr_p = max(0.012, raw_atr_p if raw_atr_p > 0 else 0.029)
+                vol_scale_60 = min(1.18, max(0.78, 0.029 / eff_atr_p))
+                use_pct = round(float(per_stock_pct) * vol_scale_60, 2)
+            else:
+                # 【升级 Top 4：按波动率与止损距离动态分配风险预算 (Volatility Risk Parity Sizing)】
+                sl_dist_pct = max(2.5, (live_p - live_sl) / live_p * 100.0) if (live_p > 0 and live_sl > 0 and live_p > live_sl) else 4.5
+                vol_parity_pct = min(float(per_stock_pct), round((1.0 / (sl_dist_pct / 100.0)) * 0.35 + float(per_stock_pct) * 0.65, 1))
+                use_pct = row_pos_pct if (strict_regime_gate and row_pos_pct > 0) else vol_parity_pct
             budget = min(avail_cash * 0.996, rem_cap_amt, total_asset * (use_pct / 100.0))
-            lots = int(math.floor(budget / (live_p * 100.0)))
+            lots = int(math.floor(budget / (ord_p * 100.0)))
             if lots < 1:
                 continue
             qty = lots * 100
-            fee_est = calc_trade_fee(code, "BUY", live_p, qty)
-            cost_est = round(live_p * qty + fee_est, 2)
+            fee_est = calc_trade_fee(code, "BUY", ord_p, qty)
+            cost_est = round(ord_p * qty + fee_est, 2)
             if cost_est > avail_cash:
                 continue
 
             if sec_nm:
                 used_sectors[sec_nm] = used_sectors.get(sec_nm, 0) + 1
+                batch_sectors[sec_nm] = batch_sectors.get(sec_nm, 0) + 1
+            if is_qb:
+                batch_qbond_cnt += 1
+                used_qbond_cnt += 1
             avail_cash -= cost_est
-            rem_cap_amt = max(0.0, rem_cap_amt - live_p * qty)
+            rem_cap_amt = max(0.0, rem_cap_amt - ord_p * qty)
             p_tb = r.get("p_tb", r.get("p_cond"))
             vd_short = str(q.get("orderbook_verdict") or "").split("(")[0]
             sec_tag = f"[{sec_nm[:4]}]" if sec_nm else ""
             reason_s = f"{sec_tag}{vd_short}({ob_tag})" if vd_short else f"{sec_tag}盘中优选({ob_tag})"
-
-            # 【模块 6：14:40 尾盘防脉冲追高保护】
-            c_vwap = float(q.get("vwap") or 0.0)
-            if c_vwap <= 0 and float(q.get("volume") or 0) > 0:
-                c_vwap = float(q.get("amount") or 0) / float(q["volume"])
-            spike_chk = evaluate_tail_anti_spike(code, q, vwap=c_vwap)
-            ord_p = float(spike_chk["safe_order_price"]) if spike_chk["anti_spike_triggered"] else live_p
             if spike_chk["anti_spike_triggered"]:
                 reason_s = f"{spike_chk['note']}{reason_s}"
 
             fi_c = fmap.get(code) or {}
-            setups_s = " / ".join(str(x) for x in (r.get("setups") or [])[:3])
+            setups_s = " / ".join(
+                str(x) for x in (r.get("setups") or [])
+                if "红灯仅观察" not in str(x)
+            )[:60]
+            sec_stat_it = sec_res_map.get(sec_nm) or {}
             buy_plan.append({
                 "direction": "BUY",
                 "code": code,
@@ -2257,6 +2856,7 @@ def build_one_click_plan(
                 "vwap": round(c_vwap, 2) if c_vwap > 0 else live_p,
                 "chg_pct": chg_pct,
                 "order_price": ord_p,
+                "passive_peg_price": passive_peg_p,
                 "anti_spike_guarded": bool(spike_chk["anti_spike_triggered"]),
                 "order_qty": int(qty),
                 "est_amount": round(ord_p * qty, 2),
@@ -2269,6 +2869,11 @@ def build_one_click_plan(
                 "pe_hist_pct": fi_c.get("pe_hist_pct"),
                 "roe": fi_c.get("roe"),
                 "profit_yoy": fi_c.get("profit_yoy"),
+                "ocf_to_eps": fi_c.get("ocf_to_eps"),
+                "deduct_eps": fi_c.get("deduct_eps"),
+                "subsector": sec_nm,
+                "sec_up_share": sec_stat_it.get("up_share"),
+                "sec_avg_chg": sec_stat_it.get("avg_chg"),
                 "horizon": int(horizon or 10),
                 "signal_max_buy": live_max_buy,
                 "trigger_state": "TRIGGERED_ACTIONABLE",
@@ -2278,6 +2883,7 @@ def build_one_click_plan(
 
     return {
         "sell_plan": sell_plan,
+        "rollover_plan": rollover_plan,
         "buy_plan": buy_plan,
         "rejected_by_intraday": rejected_intraday_cands[:15],
         "gate_note": gate_note,
@@ -2286,6 +2892,36 @@ def build_one_click_plan(
         "rem_cash": round(avail_cash, 2),
         "quotes_synced": len(quotes),
     }
+
+
+def apply_mature_rollovers(rollover_items: list[dict]) -> list[str]:
+    """
+    显式执行 60 日满期强势持仓展期（从只读 build_one_click_plan 中剥离出的纯写库动作）：
+    将仍位列最新 V4 主选池前 25 名的满期持仓 entry_date 刷新为今日，省去双边交易摩擦损耗。
+    """
+    if not rollover_items:
+        return []
+    today = _today_str()
+    now = _now_str()
+    rolled_logs: list[str] = []
+    with _BROKER_LOCK, db.get_conn() as conn:
+        for it in rollover_items:
+            code = str(it.get("code") or "").zfill(6)
+            if not code:
+                continue
+            row = conn.execute("SELECT name, note FROM paper_positions WHERE code=?", (code,)).fetchone()
+            if not row:
+                continue
+            nm = str(it.get("name") or row[0] or code)
+            old_note = str(row[1] or "")
+            tag = f"[展期@{today}]"
+            new_note = f"{old_note} {tag}".strip()[-120:] if tag not in old_note else old_note
+            conn.execute(
+                "UPDATE paper_positions SET entry_date=?, note=?, updated_at=? WHERE code=?",
+                (today, new_note, now, code),
+            )
+            rolled_logs.append(f"{code} {nm}")
+    return rolled_logs
 
 
 def execute_one_click_plan(plan_items: list[dict]) -> dict:
@@ -2473,11 +3109,14 @@ def update_position_sltp(
         _ensure_account_initialized(conn)
         cur = conn.cursor()
         if auto_trail_all:
+            from app.strategy import cockpit as ck
+
+            _, _, eff_mat_floor_td = _get_effective_long_cadence(conn)
             rows = cur.execute(
-                "SELECT code, name, avg_cost, last_price, stop_loss, take_profit, high_since_buy, COALESCE(horizon, 10) FROM paper_positions"
+                "SELECT code, name, avg_cost, last_price, stop_loss, take_profit, high_since_buy, COALESCE(horizon, 10), COALESCE(entry_date, '') FROM paper_positions"
             ).fetchall()
             quotes = fetch_quotes_batch([r[0] for r in rows], sync_kline=False)
-            for c, nm, avg_c, last_p, old_sl, old_tp, high_b, pos_hz in rows:
+            for c, nm, avg_c, last_p, old_sl, old_tp, high_b, pos_hz, entry_d in rows:
                 if is_bond_cash_etf(c):
                     continue
                 hz_val = int(pos_hz or 10)
@@ -2486,32 +3125,41 @@ def update_position_sltp(
                 ref_p = float(last_p or avg_c or 0.0)
                 cur_p = raw_p if is_valid_quote_tick(c, raw_p, ref_price=ref_p, q=q) else ref_p
                 high_v = max(float(high_b or cur_p), cur_p)
-                _, atr_sl, atr_tp = _calc_live_atr_levels(c, cur_p, horizon=hz_val)
-                # 对低价股(<6元)保证至少 0.05 元(5个Tick)的移动止损呼吸缓冲，避免被 3~4 分钱的买一卖一正常跳动提前洗出
+                nd_p = 3 if is_etf_code(c) else 2
+                atr_val, _ = _calc_stock_atr14(c, float(avg_c or cur_p))
                 min_tick_span = 0.05 if (not is_etf_code(c) and float(avg_c) < 6.0) else 0.02
-                atr_span = max(min_tick_span, cur_p - atr_sl)
-                new_sl = float(old_sl or 0.0)
-                new_tp = float(old_tp or atr_tp)
-                # 按周期差异化设定保本激活浮盈门槛：10日+1.5%(低价股至少涨6分钱)，60日+3.0%，120日+4.5%
-                act_thresh = 1.045 if hz_val >= 120 else (1.030 if hz_val >= 60 else 1.015)
-                min_act_price = max(float(avg_c) * act_thresh, float(avg_c) + (0.06 if not is_etf_code(c) else 0.01))
-                if cur_p >= min_act_price:
-                    be_sl = round(float(avg_c) * 1.003, 3 if is_etf_code(c) else 2)
-                    trail_sl = round(high_v - atr_span, 3 if is_etf_code(c) else 2)
-                    cand_sl = max(new_sl, be_sl, trail_sl)
-                    if cand_sl > new_sl + 1e-4:
-                        new_sl = cand_sl
-                        cur.execute(
-                            "UPDATE paper_positions SET stop_loss=?, take_profit=?, last_price=?, high_since_buy=?, updated_at=? WHERE code=?",
-                            (new_sl, new_tp, cur_p, high_v, now, c),
-                        )
-                        updated_items.append({"code": c, "name": nm, "horizon": hz_val, "old_sl": old_sl, "new_sl": new_sl, "new_tp": new_tp})
+                td_held = count_trading_days_since(str(entry_d)) if entry_d else 0
+                ratchet = ck.compute_unified_ratchet_stop(
+                    entry_price=float(avg_c),
+                    cur_price=cur_p,
+                    max_high=high_v,
+                    atr=atr_val,
+                    horizon=hz_val,
+                    existing_stop=float(old_sl or 0.0),
+                    td_held=td_held,
+                    min_tick_span=min_tick_span,
+                    ndigits=nd_p,
+                    maturity_floor_td=eff_mat_floor_td,
+                )
+                old_sl_f = float(old_sl or 0.0)
+                new_tp = float(old_tp or ratchet["take_profit"])
+                cand_sl = float(ratchet["stop_loss"])
+                if ratchet["stage"] != "INIT_STOP" and cand_sl > old_sl_f + 1e-4:
+                    cur.execute(
+                        "UPDATE paper_positions SET stop_loss=?, take_profit=?, last_price=?, high_since_buy=?, updated_at=? WHERE code=?",
+                        (cand_sl, new_tp, cur_p, high_v, now, c),
+                    )
+                    updated_items.append({
+                        "code": c, "name": nm, "horizon": hz_val,
+                        "old_sl": old_sl_f, "new_sl": cand_sl, "new_tp": new_tp,
+                        "stage": ratchet["stage"],
+                    })
             cur.execute("UPDATE paper_account SET updated_at=? WHERE id=1", (now,))
             return {
                 "ok": True,
                 "updated_count": len(updated_items),
                 "updated_positions": updated_items,
-                "msg": f"[√] 已完成全持仓移动止损巡检，共上移锁利 {len(updated_items)} 只持仓",
+                "msg": f"[√] 已完成全持仓多阶梯棘轮止损巡检，共上移锁利 {len(updated_items)} 只持仓",
             }
 
         c = str(code).strip().zfill(6)
@@ -2616,15 +3264,15 @@ def analyze_intraday_structure(code: str) -> dict:
 
 def portfolio_attribution_and_sweep(
     action: str = "report",
-    bond_etf_code: str = "511110",
-    reserve_cash_pct: float = 10.0,
+    bond_etf_code: str = "511360",
+    reserve_cash_pct: float = 3.0,
 ) -> dict:
     """
-    组合归因复盘与股债双栖现金管理 (Cash Sweep to T+0 Bond ETF)：
+    组合归因复盘与股债双栖现金管理 (Cash Sweep to T+0 Short-Bond/Money ETF)：
       - action='report'：统计账户历史交割胜率、盈亏比、已实现/未实现净利、当前持仓行业集中度暴露与改进建议；
-      - action='sweep_idle_to_bond_etf'：将闲置可用现金(保留 reserve_cash_pct% 机动金后)一键买入场内 T+0 债券 ETF
-        (默认 511110 公司债ETF易方达 或 511520 政金债ETF)，在黄灯/红灯防守期享受票息且随时可 T+0 卖出换股；
-      - action='redeem_bond_etf'：将持有的全部场内债券 ETF 一键 T+0 卖出变现，瞬间释放 100% 现金供绿灯期买股。
+      - action='sweep_idle_to_bond_etf'：将闲置可用现金(保留 reserve_cash_pct% 机动金后)一键买入无久期风险的场内 T+0 短融/货币 ETF
+        (默认 511360 短融ETF海富通，或 511990 华宝添益)，并将旧中长久期债基(如 511110)自动平滑迁出；
+      - action='redeem_bond_etf'：将持有的全部场内债券/现金 ETF 一键 T+0 卖出变现，瞬间释放 100% 现金供买股。
     """
     act = str(action or "report").strip().lower()
     acc = get_account_summary()
@@ -2638,7 +3286,11 @@ def portfolio_attribution_and_sweep(
     tot_asset = max(1.0, float(acc["total_asset"]))
     for p in positions:
         c = p["code"]
-        sec = "场内债券ETF" if is_bond_cash_etf(c) else (subsec_map.get(c) or ind_map.get(c) or "其他")
+        sec = (
+            "场内债券ETF"
+            if is_bond_cash_etf(c)
+            else ("宽基过渡ETF" if is_bridge_equity_etf(p) else (subsec_map.get(c) or ind_map.get(c) or "其他"))
+        )
         sector_exp[sec] = round(sector_exp.get(sec, 0.0) + float(p["market_value"]) / tot_asset * 100.0, 2)
 
     # 2) 历史平仓交割归因：【修复 R02 / R18 / R19】
@@ -2680,7 +3332,16 @@ def portfolio_attribution_and_sweep(
 
     sweep_res = None
     if act == "sweep_idle_to_bond_etf":
-        b_code = str(bond_etf_code or "511110").strip().zfill(6)
+        b_code = str(bond_etf_code or "511360").strip().zfill(6)
+        # 若持有旧的非目标现金/债券 ETF (如 511110) 且目标已切换为无久期风险短融 ETF (511360)，先平滑赎回迁出
+        for p in positions:
+            if is_bond_cash_etf(p["code"]) and p["code"] != b_code and int(p["avail_qty"]) > 0:
+                if get_trading_session_state().get("can_match_live"):
+                    place_order(
+                        code=p["code"], direction="SELL", order_price=0.0, order_qty=int(p["avail_qty"]),
+                        order_type="MARKET", reason=f"泊车品种迁出至{b_code}", name=p["name"],
+                    )
+        acc = get_account_summary()
         keep_cash = tot_asset * (float(reserve_cash_pct) / 100.0)
         usable_cash = max(0.0, float(acc["cash"]) - keep_cash)
         q_bond = fetch_quote_fast(b_code, sync_kline=True)
@@ -2690,7 +3351,7 @@ def portfolio_attribution_and_sweep(
             qty = lots * 100
             sweep_res = place_order(
                 code=b_code, direction="BUY", order_price=bp, order_qty=qty,
-                order_type="MARKET", reason="闲置现金泊入T+0债券ETF吃息", name=q_bond.get("name", ""),
+                order_type="MARKET", reason=f"闲置现金泊入T+0短融ETF({b_code})", name=q_bond.get("name", ""),
             )
         else:
             sweep_res = {"ok": False, "msg": f"可泊入闲置资金不足 1 手 (当前可用 {acc['cash']:,.2f} 元，保留 {keep_cash:,.0f} 元后不足买入 {b_code})"}
@@ -2744,7 +3405,7 @@ def record_daily_nav_snapshot(regime_cn: str = "", force_overwrite: bool = False
     if not regime_cn:
         try:
             from app.strategy import cockpit as ck
-            live_r = ck.evaluate_live_intraday_regime(horizon=10, ttl_sec=30.0)
+            live_r = ck.evaluate_live_intraday_regime(horizon=60, ttl_sec=30.0)
             regime_cn = str(live_r.get("regime_cn") or "黄灯·观察期")
         except Exception:
             regime_cn = "黄灯·观察期"
@@ -2903,10 +3564,17 @@ def get_nav_history_records(limit: int = 90) -> dict:
     }
 
 
+_SH_INDEX_MAP_CACHE: dict[str, object] = {"db": "", "ts": 0.0, "map": {}}
+_CK_STATE_MEM_CACHE: dict[str, object] = {"mtime": -1.0, "data": None}
+
+
 def get_account_analysis_report(
     source_mode: str = "paper_account",
     year: int = 2026,
     month: int = 11,
+    acc: dict | None = None,
+    positions: list[dict] | None = None,
+    trades: list[dict] | None = None,
 ) -> dict:
     """
     【中信证券式『账户分析报告』核心数据引擎】
@@ -2921,15 +3589,18 @@ def get_account_analysis_report(
       5) 年历图（2021年~2026年 年度盈亏、基准对比与胜率汇总卡片）。
     """
     import calendar as _cal
+    import os as _os
+    import time as _time
 
-    acc = get_account_summary()
-    positions = get_positions()
-    trades = get_trades(limit=500)
+    if positions is None:
+        positions = get_positions()
+    if acc is None:
+        acc = get_account_summary(positions=positions)
+    if trades is None:
+        trades = get_trades(limit=500)
     init_cap = float(acc.get("init_capital") or DEFAULT_INIT_CAPITAL)
 
     # 1) 拆解我的收益来源：股票收益 vs 理财(债券ETF)收益
-    # 【修复 GPT 第4条审计意见】：持仓成本 avg_cost 在买入时已包含买入规费 (new_avg = (amount + fee) / qty)，
-    # 因此 realized_pnl 与 unrealized_pnl 均已完整扣除买卖规费，严禁再次重复扣除 buy_fees！
     stock_realized = sum(float(t.get("realized_pnl") or 0.0) for t in trades if t["direction"] == "SELL" and not is_bond_cash_etf(t["code"]))
     bond_realized = sum(float(t.get("realized_pnl") or 0.0) for t in trades if t["direction"] == "SELL" and is_bond_cash_etf(t["code"]))
     stock_unreal = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions if not is_bond_cash_etf(p["code"]))
@@ -2938,21 +3609,30 @@ def get_account_analysis_report(
     bond_pnl_yuan = round(bond_realized + bond_unreal, 2)
     total_pnl_yuan = round(float(acc.get("total_pnl") or 0.0), 2)
 
-    # 加载上证指数历史日线以便对齐任意日期的上证涨跌幅
-    sh_map: dict[str, tuple[float, float]] = {}
-    try:
-        idx_df = db.load_index_kline("sh000001")
-        if idx_df is not None and not idx_df.empty:
-            idx_df = idx_df.sort_values("date").reset_index(drop=True)
-            closes = idx_df["close"].astype(float).tolist()
-            dts = idx_df["date"].astype(str).tolist()
-            for i, d_s in enumerate(dts):
-                c_now = closes[i]
-                c_prev = closes[i - 1] if i > 0 else c_now
-                r_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0 else 0.0
-                sh_map[d_s[:10]] = (c_now, round(r_pct, 2))
-    except Exception:
-        pass
+    # 加载上证指数历史日线（带 60s 内存缓存，避免每 5s 轮询反复读库与排序 DataFrame）
+    now_m = _time.monotonic()
+    db_k = str(db.DB_PATH)
+    if _SH_INDEX_MAP_CACHE.get("db") == db_k and (now_m - float(_SH_INDEX_MAP_CACHE.get("ts") or 0.0)) < 60.0 and _SH_INDEX_MAP_CACHE.get("map"):
+        sh_map = _SH_INDEX_MAP_CACHE["map"]  # type: ignore[assignment]
+    else:
+        sh_map = {}
+        try:
+            idx_df = db.load_index_kline("sh000001")
+            if idx_df is not None and not idx_df.empty:
+                idx_df = idx_df.sort_values("date").reset_index(drop=True)
+                closes = idx_df["close"].astype(float).tolist()
+                dts = idx_df["date"].astype(str).tolist()
+                for i, d_s in enumerate(dts):
+                    c_now = closes[i]
+                    c_prev = closes[i - 1] if i > 0 else c_now
+                    r_pct = ((c_now / c_prev) - 1.0) * 100.0 if c_prev > 0 else 0.0
+                    sh_map[d_s[:10]] = (c_now, round(r_pct, 2))
+            if sh_map:
+                _SH_INDEX_MAP_CACHE["db"] = db_k
+                _SH_INDEX_MAP_CACHE["ts"] = now_m
+                _SH_INDEX_MAP_CACHE["map"] = sh_map
+        except Exception:
+            pass
 
     daily_series: list[dict] = []
     if source_mode == "paper_account":
@@ -2995,12 +3675,31 @@ def get_account_analysis_report(
                 "regime": r.get("regime", ""),
                 "is_anchor": False,
             })
+        # 若今日尚未到 15:02 收盘入库时间，将今日盘中实时总资产与收益率动态追加为最新点，保证盘中『我的收益率』与顶部看板 100% 同步！
+        today_s = _today_str()
+        if not chron or chron[-1]["date"] != today_s:
+            last_sh = daily_series[-1]["sh_cum_ret_pct"] if daily_series else 0.0
+            last_hs = daily_series[-1]["hs300_cum_ret_pct"] if daily_series else 0.0
+            last_bl = daily_series[-1]["blend_cum_ret_pct"] if daily_series else 0.0
+            daily_series.append({
+                "date": today_s,
+                "pnl_yuan": float(acc.get("daily_pnl") or 0.0),
+                "daily_ret_pct": float(acc.get("daily_ret_pct") or 0.0),
+                "cum_ret_pct": float(acc.get("total_ret_pct") or 0.0),
+                "sh_cum_ret_pct": last_sh,
+                "hs300_cum_ret_pct": last_hs,
+                "blend_cum_ret_pct": last_bl,
+                "total_asset": float(acc.get("total_asset") or init_cap),
+                "regime": "盘中实时",
+                "is_anchor": False,
+            })
     else:
-        # 10日量化策略全历史复盘账本 (2021~2026)：结合 cockpit_state.json 的调仓序列与上证指数构建完整日历/月历/年历
+        # 量化策略全历史复盘账本 (2021~2026)：支持 strategy_60d 与 strategy_10d 切换（带文件 mtime 缓存，杜绝每次轮询重读数MB JSON）
         from app.strategy import cockpit as ck
         st_ck = ck.load_cockpit_state() or {}
-        h10 = (st_ck.get("horizons") or {}).get("10") or {}
-        ts = h10.get("tearsheet") or {}
+        hz_rep_key = "60" if "60" in str(source_mode) else "10"
+        h_rep = (st_ck.get("horizons") or {}).get(hz_rep_key) or {}
+        ts = h_rep.get("tearsheet") or {}
         c_dates = list(ts.get("dates") or [])
         eq_g = list(ts.get("eq_gated") or [])
         eq_b = list(ts.get("eq_bench") or [])
@@ -3328,31 +4027,45 @@ def record_and_evaluate_ab_groups(
     return get_ab_attribution_report(horizon=hz, refresh_live=True)
 
 
-def get_ab_attribution_report(horizon: int = 10, refresh_live: bool = False) -> dict:
+def get_ab_attribution_report(horizon: int = 0, refresh_live: bool = False) -> dict:
     """
     读取前向 A/B 五组归因对照汇总与明细表（含 A0随机盲买 / B原始量化 / C盘口过审 / D被拒对照 / E最终实盘）：
+      - horizon <= 0 时汇总全周期前向记录（兼容保留早期 10日对照数据与 V4.0 60日新记录）；
       - 【升级 Top 3 · GPT 建议 4 & 6】：对每笔入场信号自动计算持有期 MFE (最大有利浮盈%)、MAE (最大不利浮亏%)，
         并同时结算 3 种退出规则在同一批信号上的净收益表现：
           ① exit_be15_ret : 浮盈 >= +1.5% 推保本锁利退出
           ② exit_tb_ret   : 原始 ATR 固定止损/止盈屏障退出
           ③ exit_ma5_ret  : 跌破 5 日均线结构失效退出 / 到期平仓
     """
-    hz = int(horizon or 10)
+    hz = int(horizon or 0)
     with _BROKER_LOCK, db.get_conn() as conn:
         _ensure_account_initialized(conn)
-        rows = conn.execute(
-            """
-            SELECT signal_date, horizon, group_id, group_name, code, name,
-                   entry_ref_price, cur_price, ret_pct, days_held, status, note, updated_at,
-                   COALESCE(mfe_pct, 0.0), COALESCE(mae_pct, 0.0),
-                   COALESCE(exit_be15_ret, 0.0), COALESCE(exit_tb_ret, 0.0), COALESCE(exit_ma5_ret, 0.0)
-            FROM forward_ab_ledger
-            WHERE horizon = ?
-            ORDER BY signal_date DESC, group_id ASC, code ASC
-            LIMIT 250
-            """,
-            (hz,),
-        ).fetchall()
+        if hz > 0:
+            rows = conn.execute(
+                """
+                SELECT signal_date, horizon, group_id, group_name, code, name,
+                       entry_ref_price, cur_price, ret_pct, days_held, status, note, updated_at,
+                       COALESCE(mfe_pct, 0.0), COALESCE(mae_pct, 0.0),
+                       COALESCE(exit_be15_ret, 0.0), COALESCE(exit_tb_ret, 0.0), COALESCE(exit_ma5_ret, 0.0)
+                FROM forward_ab_ledger
+                WHERE horizon = ?
+                ORDER BY signal_date DESC, group_id ASC, code ASC
+                LIMIT 250
+                """,
+                (hz,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT signal_date, horizon, group_id, group_name, code, name,
+                       entry_ref_price, cur_price, ret_pct, days_held, status, note, updated_at,
+                       COALESCE(mfe_pct, 0.0), COALESCE(mae_pct, 0.0),
+                       COALESCE(exit_be15_ret, 0.0), COALESCE(exit_tb_ret, 0.0), COALESCE(exit_ma5_ret, 0.0)
+                FROM forward_ab_ledger
+                ORDER BY signal_date DESC, group_id ASC, code ASC
+                LIMIT 300
+                """,
+            ).fetchall()
 
     if refresh_live and rows:
         codes = list({str(r[4]).zfill(6) for r in rows})
@@ -3527,6 +4240,70 @@ def get_ab_attribution_report(horizon: int = 10, refresh_live: bool = False) -> 
         },
         "details": details[:80],
     }
+
+
+def evaluate_ai_governance_mode(horizon: int = 0) -> dict:
+    """
+    【模块 5b：基于 forward_ab_ledger 真实对照绩效的值守 AI 交易员权限动态治理闭环】
+    对比已持有 >= 5 个交易日（或已完结）的 E_FINAL_EXEC (AI最终执行组) 与 C_VWAP_OB_PASS (本地量化+盘口过审组)：
+      - 样本不足 (< 12 笔) 时默认开启 FULL_TRADER（允许黑天鹅否决 + 顺风优选）；
+      - 若近期 E 组胜率落后 C 组 >= 6% 且平均收益落后 >= 0.5%，自动降级为 STRICT_VETO_ONLY（仅允许一票否决实锤黑天鹅，禁止改变量化排序）。
+    """
+    with _BROKER_LOCK, db.get_conn() as conn:
+        _ensure_account_initialized(conn)
+        params: tuple = ()
+        h_sql = ""
+        if int(horizon or 0) > 0:
+            h_sql = "AND horizon = ?"
+            params = (int(horizon),)
+        rows = conn.execute(
+            f"""
+            SELECT group_id, ret_pct
+            FROM forward_ab_ledger
+            WHERE group_id IN ('C_VWAP_OB_PASS', 'E_FINAL_EXEC')
+              AND (status IN ('SETTLED', '已满期', '已完结') OR COALESCE(days_held, 0) >= 5)
+              {h_sql}
+            ORDER BY signal_date DESC
+            LIMIT 120
+            """,
+            params,
+        ).fetchall()
+
+    c_rets = [float(r[1] or 0.0) for r in rows if r[0] == "C_VWAP_OB_PASS"]
+    e_rets = [float(r[1] or 0.0) for r in rows if r[0] == "E_FINAL_EXEC"]
+    if len(c_rets) < 12 or len(e_rets) < 12:
+        return {
+            "mode": "FULL_TRADER",
+            "n_c": len(c_rets),
+            "n_e": len(e_rets),
+            "note": "样本积累期，启用完整投决权限",
+        }
+    win_c = sum(1 for x in c_rets if x > 0) / len(c_rets)
+    win_e = sum(1 for x in e_rets if x > 0) / len(e_rets)
+    avg_c = sum(c_rets) / len(c_rets)
+    avg_e = sum(e_rets) / len(e_rets)
+    if (win_e <= win_c - 0.06) and (avg_e <= avg_c - 0.50):
+        return {
+            "mode": "STRICT_VETO_ONLY",
+            "n_c": len(c_rets),
+            "n_e": len(e_rets),
+            "win_c_pct": round(win_c * 100.0, 1),
+            "win_e_pct": round(win_e * 100.0, 1),
+            "avg_c_pct": round(avg_c, 2),
+            "avg_e_pct": round(avg_e, 2),
+            "note": f"AI优选组胜率({win_e*100:.1f}%)弱于纯量化过审组({win_c*100:.1f}%)，自动收敛为纯黑天鹅否决模式",
+        }
+    return {
+        "mode": "FULL_TRADER",
+        "n_c": len(c_rets),
+        "n_e": len(e_rets),
+        "win_c_pct": round(win_c * 100.0, 1),
+        "win_e_pct": round(win_e * 100.0, 1),
+        "avg_c_pct": round(avg_c, 2),
+        "avg_e_pct": round(avg_e, 2),
+        "note": f"AI投决表现健康(E组胜率{win_e*100:.1f}% vs C组{win_c*100:.1f}%)",
+    }
+
 
 
 

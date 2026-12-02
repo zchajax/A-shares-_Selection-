@@ -875,7 +875,7 @@ def _tool_update_position_sltp(args: dict) -> dict:
 def _tool_portfolio_attribution_and_cash_sweep(args: dict) -> dict:
     return pb.portfolio_attribution_and_sweep(
         action=str(args.get("action") or "report"),
-        bond_etf_code=str(args.get("bond_etf_code") or "511110"),
+        bond_etf_code=str(args.get("bond_etf_code") or "511360"),
         reserve_cash_pct=float(args.get("reserve_cash_pct") or 10.0),
     )
 
@@ -895,6 +895,8 @@ def _tool_autopilot_control(args: dict) -> dict:
             max_daily_buys=args.get("max_daily_buys"),
             auto_bond_sweep=args.get("auto_bond_sweep"),
             stock_query=args.get("stock_query"),
+            tranche_interval_days=args.get("tranche_interval_days"),
+            rollover_days=args.get("rollover_days"),
         )
     if act == "run_full_cycle_now":
         if any(k in args for k in ("horizon", "max_total_pos_pct", "per_stock_pct", "max_daily_buys", "auto_bond_sweep", "stock_query")):

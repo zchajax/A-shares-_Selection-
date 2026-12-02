@@ -70,11 +70,14 @@ def load_recent_market(cal_days: int = 450) -> list[dict]:
     raw = raw.sort_values(["code", "date"], kind="mergesort").reset_index(drop=True)
 
     slist = db.load_stock_list()
-    indmap = {}
+    submap = db.load_subsector_map() or {}
+    indmap = dict(submap)
     if slist is not None and not slist.empty:
         slist = slist.copy()
         slist["code"] = slist["code"].astype(str).str.zfill(6)
-        indmap = dict(zip(slist["code"], slist["industry"]))
+        for c_k, ind_v in zip(slist["code"], slist["industry"]):
+            if ind_v and str(ind_v).strip() and str(ind_v) != "None":
+                indmap[c_k] = ind_v
 
     frames = []
     for code, g in raw.groupby("code", sort=False):
@@ -108,13 +111,17 @@ def load_market(progress_cb=None):
 
     raw = _load_raw()
     slist = db.load_stock_list()
+    submap = db.load_subsector_map() or {}
     if slist is None or slist.empty:
-        indmap = {}
+        indmap = dict(submap)
         names = pd.DataFrame(columns=["code", "name"])
     else:
         slist = slist.copy()
         slist["code"] = slist["code"].astype(str).str.zfill(6)
-        indmap = dict(zip(slist["code"], slist["industry"]))
+        indmap = dict(submap)
+        for c_k, ind_v in zip(slist["code"], slist["industry"]):
+            if ind_v and str(ind_v).strip() and str(ind_v) != "None":
+                indmap[c_k] = ind_v
         names = slist
 
     last = raw.groupby("code", sort=False)["date"].agg(["min", "max", "count"])
@@ -213,7 +220,9 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
     exit_prev = close[i + horizon]
     entry_vol = vol[entry]
     exit_vol = vol[exit_]
-    lim = item["limit"]
+    lim_by_bar = proto.limit_ratio_array(item.get("code", ""), dates)
+    lim_e = lim_by_bar[entry]
+    lim_x = lim_by_bar[exit_]
     with np.errstate(invalid="ignore", divide="ignore"):
         gap_e = entry_open / entry_prev - 1.0
         gap_x = exit_open / exit_prev - 1.0
@@ -228,7 +237,7 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
     block[(block == "ok") & window_break] = "break"
     # 入场受阻（停牌或开盘涨停买不进）：资金仍为现金，不产生持仓
     block[(block == "ok") & (entry_vol <= 0)] = "suspend"
-    up = (block == "ok") & np.isfinite(gap_e) & (gap_e >= lim - proto.LIMIT_EPS)
+    up = (block == "ok") & np.isfinite(gap_e) & (gap_e >= lim_e - proto.LIMIT_EPS)
     block[up] = "limit_up"
 
     # 【修复 R03】：对于已经成功买入 (block == 'ok') 但到期日遇到跌停或停牌卖不出的持仓，
@@ -236,7 +245,7 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
     # 而是向后顺延寻找后续第一个非停牌且未封死跌停的可卖交易日开盘价真实结算（若直至样本末日仍不可卖则按末日收盘盯市结算）。
     exit_stuck = (block == "ok") & (
         (exit_vol <= 0)
-        | (np.isfinite(gap_x) & (gap_x <= -(lim - proto.LIMIT_EPS)))
+        | (np.isfinite(gap_x) & (gap_x <= -(lim_x - proto.LIMIT_EPS)))
     )
     if np.any(exit_stuck):
         stuck_indices = np.where(exit_stuck)[0]
@@ -249,7 +258,7 @@ def _signals_from_prepared(item: dict, horizon: int, min_hist: int) -> pd.DataFr
                 pc_nxt = close[nxt - 1]
                 if v_nxt > 0 and np.isfinite(o_nxt) and o_nxt > 0 and np.isfinite(pc_nxt) and pc_nxt > 0:
                     g_nxt = o_nxt / pc_nxt - 1.0
-                    if g_nxt > -(lim - proto.LIMIT_EPS):
+                    if g_nxt > -(lim_by_bar[nxt] - proto.LIMIT_EPS):
                         exit_open[k_pos] = o_nxt
                         real_exit_idx[k_pos] = nxt
                         settled = True

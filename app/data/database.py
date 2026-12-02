@@ -170,7 +170,9 @@ def init_db():
                        ("avg_profit_yoy_3q", "REAL"), ("profit_accel", "REAL"),
                        ("div_years_5y", "REAL"), ("div_avg_5y", "REAL"), ("div_min_3y", "REAL"),
                        ("ret_20d", "REAL"), ("ret_60d", "REAL"),
-                       ("ma_bull", "REAL"), ("break_high60", "REAL")):
+                       ("ma_bull", "REAL"), ("break_high60", "REAL"),
+                       ("ocf_ps", "REAL"), ("annual_ocf_ps", "REAL"),
+                       ("deduct_eps", "REAL"), ("ocf_to_eps", "REAL")):
             if _c not in _fund_cols:
                 cur.execute(f"ALTER TABLE fundamental ADD COLUMN {_c} {_t}")
         # 价格预警:对个股设置涨跌幅/价位阈值,盘中实时行情触发时高亮提示
@@ -286,7 +288,7 @@ def init_db():
             )
             """
         )
-        # 1) 历史季报序列 (Point-in-Time Financials): 按公告日 notice_date 对齐历史真实 ROE / 利润同比 / BPS
+        # 1) 历史季报序列 (Point-in-Time Financials): 按公告日 notice_date 对齐历史真实 ROE / 利润同比 / BPS / 经营现金流 / 扣非EPS
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS pit_financials (
@@ -300,12 +302,35 @@ def init_db():
                 bps          REAL,
                 gross_margin REAL,
                 board_name   TEXT,
+                ocf_ps       REAL,
+                deduct_eps   REAL,
                 PRIMARY KEY (code, report_date)
             )
             """
         )
+        _pit_cols = [r[1] for r in cur.execute("PRAGMA table_info(pit_financials)").fetchall()]
+        for _pc, _pt in (("ocf_ps", "REAL"), ("deduct_eps", "REAL")):
+            if _pc not in _pit_cols:
+                cur.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} {_pt}")
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_pit_code_notice ON pit_financials(code, notice_date)"
+        )
+        # 1b) 值守AI情报去重账本 (防止同一条公告或同一只持仓异动在盘中重复烧Token)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS intel_seen_events (
+                event_key  TEXT PRIMARY KEY,
+                code       TEXT,
+                event_type TEXT,
+                trade_date TEXT,
+                verdict    TEXT,
+                summary    TEXT,
+                created_at TEXT
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_intel_seen_date ON intel_seen_events(trade_date, code)"
         )
         # 2) 日内盘口与主力资金流 (Capital Flow & Order Imbalance)
         cur.execute(
@@ -424,17 +449,24 @@ def init_db():
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS paper_account (
-                id            INTEGER PRIMARY KEY,
-                init_capital  REAL,
-                cash          REAL,
-                frozen_cash   REAL,
-                realized_pnl  REAL,
-                total_fee     REAL,
-                auto_sl_tp    INTEGER DEFAULT 1,
-                updated_at    TEXT
+                id               INTEGER PRIMARY KEY,
+                init_capital     REAL,
+                cash             REAL,
+                frozen_cash      REAL,
+                realized_pnl     REAL,
+                total_fee        REAL,
+                auto_sl_tp       INTEGER DEFAULT 1,
+                day_start_date   TEXT DEFAULT '',
+                day_start_asset  REAL DEFAULT 0.0,
+                updated_at       TEXT
             )
             """
         )
+        for _pa_col in ("day_start_date TEXT DEFAULT ''", "day_start_asset REAL DEFAULT 0.0"):
+            try:
+                cur.execute(f"ALTER TABLE paper_account ADD COLUMN {_pa_col}")
+            except Exception:
+                pass
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS paper_positions (
@@ -526,13 +558,13 @@ def init_db():
             CREATE TABLE IF NOT EXISTS autopilot_state (
                 id                   INTEGER PRIMARY KEY,
                 enabled              INTEGER DEFAULT 0,
-                horizon              INTEGER DEFAULT 10,
-                max_total_pos_pct    REAL DEFAULT 40.0,
-                per_stock_pct        REAL DEFAULT 10.0,
-                max_daily_buys       INTEGER DEFAULT 2,
-                daily_loss_limit_pct REAL DEFAULT 1.5,
+                horizon              INTEGER DEFAULT 60,
+                max_total_pos_pct    REAL DEFAULT 90.0,
+                per_stock_pct        REAL DEFAULT 2.2,
+                max_daily_buys       INTEGER DEFAULT 14,
+                daily_loss_limit_pct REAL DEFAULT 2.5,
                 auto_bond_sweep      INTEGER DEFAULT 1,
-                bond_etf_code        TEXT DEFAULT '511110',
+                bond_etf_code        TEXT DEFAULT '511360',
                 stock_query          TEXT DEFAULT '',
                 last_run_date        TEXT DEFAULT '',
                 done_premarket       INTEGER DEFAULT 0,
@@ -542,10 +574,26 @@ def init_db():
                 daily_buys_count     INTEGER DEFAULT 0,
                 ai_tokens_today      INTEGER DEFAULT 0,
                 current_stage        TEXT DEFAULT '待命 (IDLE)',
+                last_tranche_date    TEXT DEFAULT '',
+                open_mature_slot     INTEGER DEFAULT 0,
+                done_midday_radar    INTEGER DEFAULT 0,
+                done_tail_followup   INTEGER DEFAULT 0,
                 updated_at           TEXT
             )
             """
         )
+        existing_ap_cols = {r[1] for r in cur.execute("PRAGMA table_info(autopilot_state)").fetchall()}
+        for _col_nm, _col_def in (
+            ("last_tranche_date", "last_tranche_date TEXT DEFAULT ''"),
+            ("open_mature_slot", "open_mature_slot INTEGER DEFAULT 0"),
+            ("done_midday_radar", "done_midday_radar INTEGER DEFAULT 0"),
+            ("done_tail_followup", "done_tail_followup INTEGER DEFAULT 0"),
+        ):
+            if _col_nm not in existing_ap_cols:
+                try:
+                    cur.execute(f"ALTER TABLE autopilot_state ADD COLUMN {_col_def}")
+                except Exception:
+                    pass
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS autopilot_logs (
@@ -1075,17 +1123,21 @@ def load_fundamental() -> pd.DataFrame:
              "growth_streak", "rev_growth_streak", "avg_profit_yoy_3q", "profit_accel",
              "div_years_5y", "div_avg_5y", "div_min_3y",
              "ret_20d", "ret_60d", "ma_bull", "break_high60",
+             "ocf_ps", "annual_ocf_ps", "deduct_eps", "ocf_to_eps",
              "updated_at"]
     with get_conn() as conn:
+        existing_fcols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental)").fetchall()}
         for col in ("pe_hist_pct", "pb_hist_pct", "pe_ind_pct", "peg",
                     "roe_3y_min", "roe_3y_avg", "gm_trend",
                     "growth_streak", "rev_growth_streak", "avg_profit_yoy_3q", "profit_accel",
                     "div_years_5y", "div_avg_5y", "div_min_3y",
-                    "ret_20d", "ret_60d", "ma_bull", "break_high60"):
-            try:
-                conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} REAL")
-            except Exception:
-                pass
+                    "ret_20d", "ret_60d", "ma_bull", "break_high60",
+                    "ocf_ps", "annual_ocf_ps", "deduct_eps", "ocf_to_eps"):
+            if col not in existing_fcols:
+                try:
+                    conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} REAL")
+                except Exception:
+                    pass
         try:
             return pd.read_sql(
                 "SELECT " + ",".join(_cols) + " FROM fundamental", conn)
@@ -1132,6 +1184,10 @@ def load_fundamental_map() -> dict:
             "ret_60d": getattr(r, "ret_60d", None),
             "ma_bull": getattr(r, "ma_bull", None),
             "break_high60": getattr(r, "break_high60", None),
+            "ocf_ps": getattr(r, "ocf_ps", None),
+            "annual_ocf_ps": getattr(r, "annual_ocf_ps", None),
+            "deduct_eps": getattr(r, "deduct_eps", None),
+            "ocf_to_eps": getattr(r, "ocf_to_eps", None),
         }
     return out
 
@@ -1465,18 +1521,30 @@ def load_signal_ledger(horizon: int = None, limit: int = 120) -> pd.DataFrame:
 def save_pit_financials(rows: list[tuple]):
     """
     批量写入历史季报序列 (Point-in-Time Financials)。
-    rows 元素为: (code, report_date, notice_date, eps, roe, rev_yoy, profit_yoy, bps, gross_margin, board_name)
+    兼容 10 元组或 12 元组:
+      (code, report_date, notice_date, eps, roe, rev_yoy, profit_yoy, bps, gross_margin, board_name[, ocf_ps, deduct_eps])
     """
     if not rows:
         return
     with get_conn() as conn:
+        existing_pcols = {r[1] for r in conn.execute("PRAGMA table_info(pit_financials)").fetchall()}
+        for _pc in ("ocf_ps", "deduct_eps"):
+            if _pc not in existing_pcols:
+                try:
+                    conn.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} REAL")
+                except Exception:
+                    pass
+        norm_rows = [
+            r if len(r) >= 12 else (*r[:10], None, None)
+            for r in rows
+        ]
         conn.executemany(
             """
             INSERT OR REPLACE INTO pit_financials
-                (code, report_date, notice_date, eps, roe, rev_yoy, profit_yoy, bps, gross_margin, board_name)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
+                (code, report_date, notice_date, eps, roe, rev_yoy, profit_yoy, bps, gross_margin, board_name, ocf_ps, deduct_eps)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             """,
-            rows,
+            norm_rows,
         )
 
 
@@ -1485,8 +1553,16 @@ def load_pit_financials() -> pd.DataFrame:
     cols = [
         "code", "report_date", "notice_date", "eps", "roe",
         "rev_yoy", "profit_yoy", "bps", "gross_margin", "board_name",
+        "ocf_ps", "deduct_eps",
     ]
     with get_conn() as conn:
+        existing_pcols = {r[1] for r in conn.execute("PRAGMA table_info(pit_financials)").fetchall()}
+        for _pc in ("ocf_ps", "deduct_eps"):
+            if _pc not in existing_pcols:
+                try:
+                    conn.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} REAL")
+                except Exception:
+                    pass
         try:
             df = pd.read_sql(
                 "SELECT " + ",".join(cols) + " FROM pit_financials "
@@ -1496,6 +1572,68 @@ def load_pit_financials() -> pd.DataFrame:
             return df
         except Exception:
             return pd.DataFrame(columns=cols)
+
+
+def has_seen_intel_event(event_key: str) -> bool:
+    """查询值守AI是否已处理过指定公告/异动事件，防止重复消耗Token。"""
+    if not event_key:
+        return False
+    with get_conn() as conn:
+        try:
+            r = conn.execute(
+                "SELECT 1 FROM intel_seen_events WHERE event_key = ?",
+                (str(event_key),),
+            ).fetchone()
+            return r is not None
+        except Exception:
+            return False
+
+
+def mark_seen_intel_event(
+    event_key: str,
+    code: str = "",
+    event_type: str = "",
+    trade_date: str = "",
+    verdict: str = "",
+    summary: str = "",
+):
+    """记录已处理的值守AI公告/异动事件。"""
+    if not event_key:
+        return
+    now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS intel_seen_events (
+                    event_key  TEXT PRIMARY KEY,
+                    code       TEXT,
+                    event_type TEXT,
+                    trade_date TEXT,
+                    verdict    TEXT,
+                    summary    TEXT,
+                    created_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO intel_seen_events
+                    (event_key, code, event_type, trade_date, verdict, summary, created_at)
+                VALUES (?,?,?,?,?,?,?)
+                """,
+                (
+                    str(event_key),
+                    str(code or ""),
+                    str(event_type or ""),
+                    str(trade_date or now[:10]),
+                    str(verdict or ""),
+                    str(summary or "")[:240],
+                    now,
+                ),
+            )
+        except Exception:
+            pass
 
 
 def save_capital_flow(rows: list[tuple]):

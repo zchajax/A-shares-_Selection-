@@ -52,6 +52,8 @@ def force_refresh_spot() -> dict:
         with _SPOT_LOCK:
             _SPOT_SHARED_CACHE["data"] = spot
             _SPOT_SHARED_CACHE["ts"] = time.time()
+        # 同步使涨跌幅分布短期缓存失效，确保与本轮快照严格同源同口径
+        _UPDOWN_DIST_CACHE["ts"] = 0.0
     return spot or (_SPOT_SHARED_CACHE["data"] or {})
 
 
@@ -230,6 +232,107 @@ def fetch_index_spot() -> pd.DataFrame:
     return out
 
 
+_A_SHARE_PREFIXES = ("00", "30", "60", "68", "92", "83", "87", "43")
+
+
+def _board_limit_ratio(code: str, is_st: bool = False, trade_date: str | None = None) -> float:
+    """按A股交易板块与日期返回法定涨跌停幅度(主板10%/ST 5%/双创20%[创业板2020-08-24前10%]/北证30%)。"""
+    c = str(code).zfill(6)
+    if c.startswith(("92", "83", "87", "43")):
+        return 0.30
+    if c.startswith(("688", "689")):
+        return 0.20
+    if c.startswith(("300", "301")):
+        if trade_date and str(trade_date)[:10] < "2020-08-24":
+            return 0.05 if is_st else 0.10
+        return 0.20
+    return 0.05 if is_st else 0.10
+
+
+def _calc_theoretical_limits(code: str, prev_close: float, is_st: bool = False,
+                             trade_date: str | None = None) -> tuple[float, float]:
+    """当快照缺失交易所涨跌停价字段时，按昨收与A股最小变动价位(0.01元)推算涨跌停价。"""
+    import math
+    r = _board_limit_ratio(code, is_st=is_st, trade_date=trade_date)
+    if r >= 0.29:
+        # 北交所涨跌停价格按截断/向下取整分位处理，留 1 分钱容差兼容四舍五入
+        up_p = math.floor(prev_close * (1.0 + r) * 100.0 + 1e-6) / 100.0
+        dn_p = math.ceil(prev_close * (1.0 - r) * 100.0 - 1e-6) / 100.0
+    else:
+        up_p = round(prev_close * (1.0 + r) + 1e-8, 2)
+        dn_p = round(prev_close * (1.0 - r) + 1e-8, 2)
+    return up_p, max(0.01, dn_p)
+
+
+def classify_limit_state(code: str, q: dict, trade_date: str | None = None) -> tuple[str, bool, bool]:
+    """
+    统一精确判定单只A股的涨跌停与炸板状态（供市场情绪、涨跌幅分布直方图、涨停梯队池三处共用）：
+      返回 (limit_state, is_zb, is_st)
+        - limit_state: "limit_up" | "limit_down" | ""
+        - is_zb      : True 表示盘中最高价曾触及涨停价但当前现价未封住(炸板)
+        - is_st      : True 表示 ST / *ST 标的
+    严禁使用 `chg_pct > 9.9%` 硬编码判涨停（会导致创业板/科创板20%与北交所30%大涨股被误算为涨停）。
+    """
+    if not q:
+        return "", False, False
+    nm = str(q.get("name") or "").strip()
+    nm_up = nm.upper()
+    is_st = "ST" in nm_up
+    # 注册制新股上市前5日(名称以 N 或 C 开头)无涨跌幅限制，不计入涨跌停/炸板
+    if nm_up.startswith(("N", "C")) and not is_st:
+        return "", False, False
+
+    price = q.get("price")
+    if price is None or price != price or float(price) <= 0:
+        return "", False, is_st
+    p_val = float(price)
+    high = q.get("high")
+    h_val = float(high) if (high is not None and high == high and float(high) > 0) else p_val
+    prev = q.get("prev_close")
+    prev_val = float(prev) if (prev is not None and prev == prev and float(prev) > 0) else 0.0
+
+    up_lim = q.get("up_limit")
+    dn_lim = q.get("down_limit")
+    has_exact_lim = (
+        up_lim is not None and dn_lim is not None
+        and float(up_lim) > 0 and float(dn_lim) > 0
+        and (prev_val <= 0 or (float(up_lim) > prev_val * 1.02 and float(dn_lim) < prev_val * 0.98))
+    )
+    if has_exact_lim:
+        u_v = float(up_lim)
+        d_v = float(dn_lim)
+        eps = 1e-4
+        if p_val >= u_v - eps:
+            return "limit_up", False, is_st
+        if p_val <= d_v + eps:
+            return "limit_down", False, is_st
+        is_zb = (h_val >= u_v - eps) and (p_val < u_v - eps)
+        return "", is_zb, is_st
+
+    if prev_val > 0:
+        u_v, d_v = _calc_theoretical_limits(code, prev_val, is_st=is_st, trade_date=trade_date)
+        r = _board_limit_ratio(code, is_st=is_st, trade_date=trade_date)
+        eps = 0.011 if r >= 0.29 else 1e-4
+        if p_val >= u_v - eps:
+            return "limit_up", False, is_st
+        if p_val <= d_v + eps:
+            return "limit_down", False, is_st
+        is_zb = (h_val >= u_v - eps) and (p_val < u_v - eps)
+        return "", is_zb, is_st
+
+    # 极端兜底：既无涨跌停价又无昨收时，按各板块真实涨跌幅阈值判定
+    chg = q.get("chg_pct")
+    if chg is None or chg != chg:
+        return "", False, is_st
+    c_val = float(chg)
+    lim_pct = _board_limit_ratio(code, is_st=is_st, trade_date=trade_date) * 100.0 - 0.25
+    if c_val >= lim_pct:
+        return "limit_up", False, is_st
+    if c_val <= -lim_pct:
+        return "limit_down", False, is_st
+    return "", False, is_st
+
+
 def _activity_from_spot(spot: dict) -> dict:
     """用腾讯全市场实时快照秒算沪深京A股涨跌家数、涨跌停(含ST与不含ST)、停牌与活跃度(零外部阻塞)。"""
     if not spot:
@@ -237,7 +340,7 @@ def _activity_from_spot(spot: dict) -> dict:
     up = down = flat = halt = zt = dt = zt_real = dt_real = 0
     latest_ts = ""
     for code, q in spot.items():
-        if not q or not str(code).startswith(("00", "30", "60", "68", "92", "83", "87", "43")):
+        if not q or not str(code).startswith(_A_SHARE_PREFIXES):
             continue
         if q.get("stale"):
             halt += 1
@@ -256,31 +359,15 @@ def _activity_from_spot(spot: dict) -> dict:
             down += 1
         else:
             flat += 1
-        nm = str(q.get("name") or "")
-        is_st = "ST" in nm.upper()
-        up_lim = q.get("up_limit")
-        dn_lim = q.get("down_limit")
-        if up_lim and up_lim > 0 and dn_lim and dn_lim > 0:
-            if float(price) >= float(up_lim) - 1e-4:
-                zt += 1
-                if not is_st:
-                    zt_real += 1
-            elif float(price) <= float(dn_lim) + 1e-4:
-                dt += 1
-                if not is_st:
-                    dt_real += 1
-        else:
-            lim = 29.5 if str(code).startswith(("92", "83", "87", "43")) else (
-                19.5 if str(code).startswith(("300", "301", "688", "689")) else (4.85 if is_st else 9.75)
-            )
-            if c_val >= lim:
-                zt += 1
-                if not is_st:
-                    zt_real += 1
-            elif c_val <= -lim:
-                dt += 1
-                if not is_st:
-                    dt_real += 1
+        lim_state, _, is_st = classify_limit_state(str(code), q)
+        if lim_state == "limit_up":
+            zt += 1
+            if not is_st:
+                zt_real += 1
+        elif lim_state == "limit_down":
+            dt += 1
+            if not is_st:
+                dt_real += 1
     tot = up + down + flat
     act_pct = f"{(up / tot * 100):.2f}%" if tot > 0 else "—"
     if len(latest_ts) >= 14 and latest_ts[:14].isdigit():
@@ -754,26 +841,88 @@ def backfill_sector_valuation_history(name: str, days: int = 300) -> int:
     return 0
 
 
+def _spot_trade_date_ymd(spot: dict | None) -> str:
+    """从实时快照提取最新交易日 YYYYMMDD（周末/盘后休市时自动锚定最近交易日而非自然日周末）。"""
+    latest_ts = ""
+    if spot:
+        for q in spot.values():
+            if not q or q.get("stale"):
+                continue
+            ts = str(q.get("ts") or "")
+            if len(ts) >= 8 and ts[:8].isdigit() and ts[:8] > latest_ts:
+                latest_ts = ts[:8]
+    if len(latest_ts) == 8:
+        return latest_ts
+    return datetime.datetime.now().strftime("%Y%m%d")
+
+
+def _compute_board_ladder_from_db(
+    zt_codes: list[str],
+    spot: dict,
+    today_iso: str,
+) -> tuple[int, int, list[tuple[int, int]]]:
+    """当东财涨停池超时不可用时，用本地 daily_kline 秒算涨停股真实连板高度与连板梯队。"""
+    if not zt_codes:
+        return 0, 0, []
+    board_map: dict[str, int] = {str(c).zfill(6): 1 for c in zt_codes}
+    try:
+        dt0 = datetime.datetime.strptime(today_iso[:10], "%Y-%m-%d")
+    except Exception:
+        dt0 = datetime.datetime.now()
+    since_iso = (dt0 - datetime.timedelta(days=45)).strftime("%Y-%m-%d")
+    codes_norm = list(board_map.keys())
+    try:
+        with db.get_conn() as conn:
+            ph = ",".join(["?"] * len(codes_norm))
+            rows = conn.execute(
+                f"SELECT code, date, close, volume FROM daily_kline "
+                f"WHERE code IN ({ph}) AND date >= ? AND date < ? "
+                f"ORDER BY code ASC, date ASC",
+                (*codes_norm, since_iso, today_iso[:10]),
+            ).fetchall()
+        by_code: dict[str, list[tuple[str, float]]] = {}
+        for c, d_s, cl_v, vol_v in rows:
+            if cl_v is None or float(cl_v) <= 0:
+                continue
+            if vol_v is not None and float(vol_v) <= 0:
+                continue  # 跳过停牌零量K线
+            by_code.setdefault(str(c).zfill(6), []).append((str(d_s), float(cl_v)))
+
+        for c in codes_norm:
+            hist = by_code.get(c) or []
+            if len(hist) < 2:
+                continue
+            q = spot.get(c) or {}
+            is_st = "ST" in str(q.get("name") or "").upper()
+            streak = 0
+            for idx in range(len(hist) - 1, 0, -1):
+                d_cur, c_cur = hist[idx]
+                _, c_prev = hist[idx - 1]
+                if c_prev <= 0:
+                    break
+                u_lim, _ = _calc_theoretical_limits(c, c_prev, is_st=is_st, trade_date=d_cur)
+                eps = 0.011  # 前复权历史收盘容许1分钱复权舍入误差
+                if c_cur >= u_lim - eps:
+                    streak += 1
+                else:
+                    break
+            board_map[c] = 1 + streak
+    except Exception:  # noqa
+        pass
+
+    s_boards = pd.Series(list(board_map.values()), dtype="int64")
+    max_b = int(s_boards.max()) if not s_boards.empty else 0
+    first_b = int((s_boards <= 1).sum()) if not s_boards.empty else 0
+    vc = s_boards[s_boards >= 2].value_counts()
+    ladder = [(int(b), int(vc[b])) for b in sorted(vc.index, reverse=True)]
+    return max_b, first_b, ladder
+
+
 def fetch_limit_pool() -> dict:
     """
-    拉取涨停池 + 炸板池(东财 stock_zt_pool_em / stock_zt_pool_zbgc_em),
+    拉取涨停池 + 炸板池(优先东财 stock_zt_pool_em / stock_zt_pool_zbgc_em，
+    任一超时自动回退腾讯全市场实时快照精确涨停价 + 本地日线连板数计算)，
     计算 A 股情绪周期核心指标: 连板高度、涨停梯队、封板率、炸板数。
-
-    · 涨停池每行含"连板数"(连续涨停天数)、"炸板次数"、"涨停统计"(如 4/3 =
-      近4日3板)。连板高度 = 全场最大连板数; 梯队 = 各连板档位家数。
-    · 封板率 = 涨停家数 / (涨停家数 + 炸板家数): 越高说明封板越稳、情绪越强。
-
-    返回 dict(拉取失败对应字段为 None / 空):
-      {
-        "zt_count": 涨停家数(int),
-        "zb_count": 炸板家数(int),
-        "seal_rate": 封板率(0~100 的 float, 或 None),
-        "max_board": 最高连板数(int, 如 5 表示有个股5连板),
-        "ladder": [(连板数, 家数), ...] 按连板数降序(仅含>=2连板, 首板另计),
-        "first_board": 首板(1板)家数(int),
-        "date": 数据日期(yyyymmdd 字符串),
-      }
-    带 45s 进程内缓存(盘中连板/封板变化不会太快, 避免定时刷新反复拉)。
     """
     fetcher._check_ak()
     now = time.time()
@@ -781,10 +930,11 @@ def fetch_limit_pool() -> dict:
             and now - _LIMIT_POOL_CACHE["ts"] < _LIMIT_POOL_TTL):
         return _LIMIT_POOL_CACHE["data"]
 
+    spot = _shared_spot()
+    day = _spot_trade_date_ymd(spot)
+    today_iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
     out = {"zt_count": None, "zb_count": None, "seal_rate": None,
-           "max_board": None, "ladder": [], "first_board": None, "date": None}
-    day = datetime.datetime.now().strftime("%Y%m%d")
-    out["date"] = day
+           "max_board": None, "ladder": [], "first_board": None, "date": day}
 
     # ---- 涨停池: 连板高度 / 梯队 / 涨停家数 (限 3.0s 超时，防止东财断连挂起) ----
     zt = _run_bounded(lambda: ak.stock_zt_pool_em(date=day), timeout_s=3.0, default=None) if ak else None
@@ -803,29 +953,30 @@ def fetch_limit_pool() -> dict:
     if zb is not None and not zb.empty:
         out["zb_count"] = int(len(zb))
 
-    # ---- 若东财涨停池被限流断连，直接用腾讯快照 + 本地日线秒算涨停/炸板与连板高度 ----
-    if out["zt_count"] is None:
-        spot = _shared_spot()
-        if spot:
-            zt_codes = []
-            zb_cnt = 0
-            for code, q in spot.items():
-                if not q or q.get("stale"):
-                    continue
-                prev = q.get("prev_close") or 0.0
-                price = q.get("price") or 0.0
-                high = q.get("high") or 0.0
-                if prev <= 0 or price <= 0:
-                    continue
-                lim_r = 0.198 if str(code).startswith(("300", "301", "688", "689")) else 0.098
-                if (price / prev - 1.0) >= lim_r:
-                    zt_codes.append(str(code))
-                elif (high / prev - 1.0) >= lim_r:
-                    zb_cnt += 1
-            out["zt_count"] = len(zt_codes)
-            out["zb_count"] = zb_cnt
-            out["first_board"] = len(zt_codes)
-            out["max_board"] = 1 if zt_codes else 0
+    # ---- 快照精确兜底：无论涨停池或炸板池哪一个被东财限流，均用腾讯精确涨跌停价 + 本地日线无缝补齐 ----
+    if spot and (out["zt_count"] is None or out["zb_count"] is None):
+        zt_codes_real: list[str] = []
+        zb_cnt_real = 0
+        for code, q in spot.items():
+            c_str = str(code)
+            if not q or q.get("stale") or not c_str.startswith(_A_SHARE_PREFIXES):
+                continue
+            lim_state, is_zb, is_st = classify_limit_state(c_str, q, trade_date=today_iso)
+            if is_st:
+                continue  # 情绪连板池统一按非ST真实涨停/炸板口径统计，与东财涨停池一致
+            if lim_state == "limit_up":
+                zt_codes_real.append(c_str)
+            elif is_zb:
+                zb_cnt_real += 1
+
+        if out["zt_count"] is None:
+            out["zt_count"] = len(zt_codes_real)
+            max_b, first_b, ladder = _compute_board_ladder_from_db(zt_codes_real, spot, today_iso)
+            out["max_board"] = max_b
+            out["first_board"] = first_b
+            out["ladder"] = ladder
+        if out["zb_count"] is None:
+            out["zb_count"] = zb_cnt_real
 
     # ---- 封板率 = 涨停 / (涨停 + 炸板) ----
     zt_n, zb_n = out["zt_count"], out["zb_count"]
@@ -965,7 +1116,12 @@ def fetch_volume_compare(today_sh_vol: float = None,
     return out
 
 
-# 涨跌幅分布档位: (下界(不含), 上界(含), 展示名)。从跌停到涨停 10 档。
+# 涨跌幅分布展示档位顺序（从跌停到涨停共 10 档；涨跌停严格按各板块真实涨跌停价判定，绝不硬卡 ±9.9%！）
+UPDOWN_BIN_LABELS = [
+    "跌停", "跌7+", "跌5~7", "跌2~5", "跌0~2",
+    "涨0~2", "涨2~5", "涨5~7", "涨7+", "涨停",
+]
+# 兼容外部旧引用
 UPDOWN_BINS = [
     (-100.0, -9.9, "跌停"), (-9.9, -7.0, "跌7+"), (-7.0, -5.0, "跌5~7"),
     (-5.0, -2.0, "跌2~5"), (-2.0, 0.0, "跌0~2"), (0.0, 2.0, "涨0~2"),
@@ -974,25 +1130,53 @@ UPDOWN_BINS = [
 ]
 
 
+def _classify_updown_bin(code: str, q: dict, trade_date: str | None = None) -> str | None:
+    """
+    将单只有效交易A股分入 10 档涨跌幅分布桶：
+      1) 优先用 classify_limit_state 精确判定『涨停』/『跌停』（主板10%、ST 5%、双创20%、北交所30%），
+         杜绝把双创/北交所涨 +10%~+19% 未封板个股误算进『涨停』（修复周五460家涨停显示成1429家的Bug），
+         同时确保 +5% 封板的 ST 涨停股准确归入『涨停』而非『涨2~5』。
+      2) 平盘股 (chg_pct == 0.0) 不计入『跌0~2』或『涨0~2』（修复平盘股被算进『跌0~2』的Bug）。
+      3) 未涨停且涨幅 > 7%（含双创/北交所 +10%~+29% 未封板大涨股）统一归入『涨7+』；
+         未跌停且跌幅 <= -7% 统一归入『跌7+』。
+    """
+    if not q or q.get("stale") or not str(code).startswith(_A_SHARE_PREFIXES):
+        return None
+    chg = q.get("chg_pct")
+    price = q.get("price")
+    if chg is None or chg != chg or price is None or price != price or float(price) <= 0:
+        return None
+    lim_state, _, _ = classify_limit_state(str(code), q, trade_date=trade_date)
+    if lim_state == "limit_up":
+        return "涨停"
+    if lim_state == "limit_down":
+        return "跌停"
+    c_val = float(chg)
+    if c_val == 0.0:
+        return "平盘"
+    if c_val > 0.0:
+        if c_val <= 2.0:
+            return "涨0~2"
+        if c_val <= 5.0:
+            return "涨2~5"
+        if c_val <= 7.0:
+            return "涨5~7"
+        return "涨7+"
+    else:
+        if c_val > -2.0:
+            return "跌0~2"
+        if c_val > -5.0:
+            return "跌2~5"
+        if c_val > -7.0:
+            return "跌5~7"
+        return "跌7+"
+
+
 def fetch_updown_dist() -> dict:
     """
-    全市场涨跌幅分布直方图: 统计各涨跌幅档位的个股家数, 看清是普涨、普跌
-    还是分化。复用 realtime.fetch_spot()(新浪全市场快照, 项目盯盘同源),
-    不额外新增数据源。
-
-    该快照较大(~5500 只, ~20s), 故带 60s 进程内缓存, 且应由独立慢速线程
-    调用(不要塞进行情页 10s 快刷新循环, 以免拖慢指数/涨跌家数刷新)。
-
-    返回 dict:
-      {
-        "bins": [(档位名, 家数), ...] 从跌停到涨停 10 档,
-        "up": 上涨家数, "down": 下跌家数, "flat": 平盘家数,
-        "total": 有效统计只数,
-        "median": 全市场个股涨跌幅中位数(%), "mean": 平均涨跌幅(%),
-      }
-    中位数比指数更能反映"多数股票的真实体感"(指数被权重股扭曲时尤甚);
-    中位数与均值的差可揭示分布偏态(均值>>中位数=少数大牛股拉高均值、多数在跌)。
-    拉取失败返回空 bins。
+    全市场涨跌幅分布直方图: 统计各涨跌幅档位的个股家数, 看清是普涨、普跌还是分化。
+    与 _activity_from_spot 严格共享同一套沪深京A股过滤与精确涨跌停判定规则，
+    保证『涨跌幅分布·涨停/跌停柱』与『市场情绪·涨停/跌停家数』100% 精确一致。
     """
     now = time.time()
     if (_UPDOWN_DIST_CACHE["data"] is not None
@@ -1000,24 +1184,41 @@ def fetch_updown_dist() -> dict:
         return _UPDOWN_DIST_CACHE["data"]
 
     out = {"bins": [], "up": None, "down": None, "flat": None, "total": None,
-           "median": None, "mean": None}
+           "median": None, "mean": None, "zt": None, "dt": None}
     spot = _shared_spot()
     if not spot:
         return out
-    chgs = [q.get("chg_pct") for q in spot.values()
-            if q and q.get("chg_pct") is not None and not q.get("stale")]
+    day = _spot_trade_date_ymd(spot)
+    today_iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+
+    counts = {lab: 0 for lab in UPDOWN_BIN_LABELS}
+    chgs: list[float] = []
+    up_n = down_n = flat_n = 0
+    for code, q in spot.items():
+        b_lab = _classify_updown_bin(str(code), q, trade_date=today_iso)
+        if b_lab is None:
+            continue
+        c_val = float(q["chg_pct"])
+        chgs.append(c_val)
+        if c_val > 0.0:
+            up_n += 1
+        elif c_val < 0.0:
+            down_n += 1
+        else:
+            flat_n += 1
+        if b_lab in counts:
+            counts[b_lab] += 1
+
     if not chgs:
         return out
     s = pd.Series(chgs, dtype="float64")
-    bins = []
-    for lo, hi, lab in UPDOWN_BINS:
-        n = int(((s > lo) & (s <= hi)).sum())
-        bins.append((lab, n))
-    out["bins"] = bins
-    out["up"] = int((s > 0).sum())
-    out["down"] = int((s < 0).sum())
-    out["flat"] = int((s == 0).sum())
-    out["total"] = int(len(s))
+    out["bins"] = [(lab, int(counts[lab])) for lab in UPDOWN_BIN_LABELS]
+    out["up"] = int(up_n)
+    out["down"] = int(down_n)
+    out["flat"] = int(flat_n)
+    out["total"] = int(len(chgs))
+    out["zt"] = int(counts["涨停"])
+    out["dt"] = int(counts["跌停"])
     out["median"] = round(float(s.median()), 2)
     out["mean"] = round(float(s.mean()), 2)
 

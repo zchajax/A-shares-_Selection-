@@ -159,6 +159,8 @@ DEFAULT_SECTION_HEIGHTS = {
     "watch_ai_win": 220,      # 自选页 AI 点评面板
     "watch_table": 260,       # 自选持仓监控表
     "alert_fired": 75,        # 触发的价格预警栏
+    # Tab 7: 模拟实盘交易
+    "pt_pos_table": 285,      # 当前模拟持仓列表(支持上下拖拽调节高度并持久化)
 }
 MKT_SECTION_HEIGHTS = dict(DEFAULT_SECTION_HEIGHTS)
 MKT_SECTION_MIN = 45       # 拖拽时单块最小高度
@@ -496,16 +498,16 @@ def _refresh_cache_info():
 
 
 def _refresh_market_state():
-    """刷新左侧"市场环境闸门"状态。优先使用四层量化引擎的三态判定。"""
+    """刷新左侧"市场环境闸门"状态。对齐当前作战台选中周期(10/60/120日)的三态判定。"""
     try:
         from app.strategy import cockpit as ck
-        st = ck.load_cockpit_state()
-        if st and st.get("today_regime"):
-            tr = st["today_regime"]
-            reg = tr.get("regime")
-            cn = tr.get("regime_cn") or reg
-            d = st.get("asof") or tr.get("date") or ""
-            dpg.set_value("market_info", f"环境: {cn}  {d}")
+        cur_h = probability_desk.get_current_horizon() if probability_desk else 60
+        live_tr = ck.evaluate_live_intraday_regime(horizon=cur_h, ttl_sec=15.0)
+        if live_tr and live_tr.get("regime"):
+            reg = live_tr.get("regime")
+            cn = live_tr.get("regime_cn") or reg
+            d = live_tr.get("live_updated_at") or live_tr.get("date") or ""
+            dpg.set_value("market_info", f"环境({cur_h}日): {cn}\n{d}")
             col = (70, 225, 130) if reg == ck.REGIME_BULL else (
                 (240, 80, 80) if reg == ck.REGIME_BEAR else (255, 200, 80)
             )
@@ -4827,7 +4829,7 @@ def _render_market_mood(vol, pool):
             dpg.add_text("涨停梯队数据未就绪", color=(150, 150, 150))
         if zt_n is not None:
             dpg.add_text("   ", color=(140, 140, 140))
-            dpg.add_text(f"涨停 {zt_n}", color=(230, 60, 60))
+            dpg.add_text(f"非ST涨停 {zt_n}", color=(230, 60, 60))
         if zb_n is not None:
             dpg.add_text(" / ", color=(140, 140, 140))
             dpg.add_text(f"炸板 {zb_n}", color=(230, 160, 60))
@@ -4963,7 +4965,8 @@ def _persist_breadth(dist, pool, idx_df):
         "amount_yi": amt_yi,
         "vol_ratio": vol.get("ratio_pct"),
     }
-    day = datetime.now().strftime("%Y-%m-%d")
+    ts_raw = str(act.get("统计日期") or "").strip()
+    day = ts_raw[:10] if (len(ts_raw) >= 10 and ts_raw[4] == "-" and ts_raw[7] == "-") else datetime.now().strftime("%Y-%m-%d")
     try:
         db.save_market_breadth(day, row)
     except Exception:  # noqa
@@ -5562,17 +5565,21 @@ def on_refresh_market(sender=None, app_data=None, user_data=None):
                 dpg.configure_item("mkt_refresh_btn", enabled=True, label="刷新行情")
             idx_df, act, summ, board, vol, pool = data
             try:
-                if dist_data and dist_data.get("bins"):
-                    STATE["mkt_dist"] = dist_data
-                    _render_updown_dist(dist_data)
-                _render_market(idx_df, act, summ)
-                _render_market_mood(vol, pool)
                 STATE["mkt_board_df"] = board
                 STATE["mkt_idx_df"] = idx_df
                 STATE["mkt_act"] = act
                 STATE["mkt_summ"] = summ
                 STATE["mkt_vol"] = vol
                 STATE["mkt_pool"] = pool
+                if dist_data and dist_data.get("bins"):
+                    STATE["mkt_dist"] = dist_data
+                    _render_updown_dist(dist_data)
+                    try:
+                        _persist_breadth(dist_data, pool, idx_df)
+                    except Exception:  # noqa
+                        pass
+                _render_market(idx_df, act, summ)
+                _render_market_mood(vol, pool)
                 _render_board(board)
                 _render_board_diagnosis(board)
                 _render_market_verdict()
@@ -5616,13 +5623,34 @@ def _selected_is_market(sel) -> bool:
         return False
 
 
+def _selected_is_tab(sel, target_alias: str) -> bool:
+    if sel is None or sel == 0:
+        return False
+    try:
+        tid = dpg.get_alias_id(target_alias)
+    except Exception:
+        tid = None
+    if isinstance(sel, str):
+        if sel == target_alias:
+            return True
+        try:
+            return dpg.get_alias_id(sel) == tid
+        except Exception:
+            return False
+    try:
+        return int(sel) == int(tid)
+    except Exception:
+        return False
+
+
 def _on_main_tab_changed(sender=None, app_data=None, user_data=None):
-    """主标签栏切换回调(主线程触发)。切到『行情』页且尚未加载过数据时自动拉取一次。"""
+    """主标签栏切换回调(主线程触发)。切到『行情』页且尚未加载过数据时自动拉取一次；切回『模拟实盘交易』时无阻塞同步最新快照。"""
     try:
         is_mkt = _selected_is_market(app_data)
         STATE["active_is_market"] = is_mkt
         if is_mkt and STATE.get("mkt_idx_df") is None and not STATE.get("mkt_refresh_inflight"):
             on_refresh_market()
+        paper_trade_panel.set_tab_active(_selected_is_tab(app_data, "tab_paper_trade"))
     except Exception:
         pass
 
@@ -5664,17 +5692,21 @@ def _mkt_poll_worker():
                         STATE["mkt_refresh_inflight"] = False
                         idx_df, act, summ, board, vol, pool = data
                         try:
-                            if dist_data and dist_data.get("bins"):
-                                STATE["mkt_dist"] = dist_data
-                                _render_updown_dist(dist_data)
-                            _render_market(idx_df, act, summ)
-                            _render_market_mood(vol, pool)
                             STATE["mkt_board_df"] = board
                             STATE["mkt_idx_df"] = idx_df
                             STATE["mkt_act"] = act
                             STATE["mkt_summ"] = summ
                             STATE["mkt_vol"] = vol
                             STATE["mkt_pool"] = pool
+                            if dist_data and dist_data.get("bins"):
+                                STATE["mkt_dist"] = dist_data
+                                _render_updown_dist(dist_data)
+                                try:
+                                    _persist_breadth(dist_data, pool, idx_df)
+                                except Exception:  # noqa
+                                    pass
+                            _render_market(idx_df, act, summ)
+                            _render_market_mood(vol, pool)
                             _update_board_values(board)
                             _render_board_diagnosis(board)
                             _render_market_verdict()
@@ -7662,6 +7694,9 @@ def build_ui():
                             on_trade_changed=_on_paper_trade_changed,
                             post_ui=_post_ui,
                             get_quant_info=probability_desk.get_stock_quant_info,
+                            section_heights=MKT_SECTION_HEIGHTS,
+                            add_drag_handle=_add_mkt_section_handle,
+                            on_reset_layout=on_reset_ui_layout,
                         )
 
     # 初始化

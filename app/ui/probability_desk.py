@@ -27,7 +27,7 @@ _COCKPIT = None
 _WM_STATE = None
 _FUNDA_MAP: dict[str, dict] = {}
 _RISK_CAL_MAP: dict[str, list[dict]] = {}
-_CUR_HORIZON = 10      # 10 | 60 | 120
+_CUR_HORIZON = 60      # 10 | 60 | 120 (默认启动对齐 V4.0 60日液态双因子核心)
 _ALL_ROWS = []
 _PICK_ROWS = []
 _AI_ROWS = []
@@ -631,7 +631,7 @@ def _paint(st: dict):
         )
     _set("prob_metrics", "★ 绿灯期主力策略样本外表现: " + "  |  ".join(v_parts))
 
-    sl_m, tp_m, _ = ck.TB_PARAMS.get(h, (1.5, 2.5, 0.01))
+    sl_m, tp_m, _ = ck.TB_PARAMS.get(h, (1.8, 2.7, 0.01))
     p_tbs = [r.get("p_tb", r.get("p_cond")) for r in _ALL_ROWS if r.get("p_cond") is not None]
     span_s = f"全市场 {len(_ALL_ROWS)} 只实战胜率分布 {_pct(min(p_tbs))}~{_pct(max(p_tbs))} · " if p_tbs else ""
     _set(

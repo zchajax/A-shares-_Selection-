@@ -345,7 +345,7 @@ def _window_ends(start: date, today: date):
     """每段最多 640 根，大约覆盖 900 个自然日。步长 700 天，保证两段重叠。"""
     ends = []
     cursor = today
-    for _ in range(8):
+    for _ in range(12):
         ends.append(cursor)
         if cursor - timedelta(days=900) <= start:
             break
@@ -599,11 +599,22 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
     real_start = start_date
     do_append = False
     last = None
+    old_last_close = None
     if incremental:
         last = db.get_last_date(code) if known_last is _UNSET else known_last
         if last:
             real_start = str(last).replace("-", "")[:8]
             do_append = True
+            try:
+                with db.get_conn() as _conn_kl:
+                    _r_lc = _conn_kl.execute(
+                        "SELECT close FROM daily_kline WHERE code=? AND date=?",
+                        (code, str(last)[:10]),
+                    ).fetchone()
+                    if _r_lc and _r_lc[0] is not None:
+                        old_last_close = float(_r_lc[0])
+            except Exception:
+                old_last_close = None
 
     df = _fetch_daily_raw(sina_symbol, real_start, adjust)
     if df is None or df.empty:
@@ -611,22 +622,72 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
     else:
         df = df.dropna(subset=["close"]).reset_index(drop=True)
 
+    # 【修复 L4 除权除息断层】：核对重叠日收盘价或当日昨收，若发生除权除息(>0.4%)自动重拉全量前复权历史！
+    if do_append and adjust == "qfq":
+        need_full_qfq = False
+        if old_last_close and old_last_close > 0 and not df.empty and last:
+            m_ov = df[df["date"] == str(last)[:10]]
+            if not m_ov.empty:
+                tx_c = float(m_ov["close"].iloc[-1])
+                if abs(tx_c - old_last_close) / old_last_close > 0.004:
+                    need_full_qfq = True
+        if (
+            not need_full_qfq
+            and qt_bar
+            and qt_bar.get("date")
+            and last
+            and str(qt_bar["date"])[:10] > str(last)[:10]
+            and old_last_close
+            and old_last_close > 0
+            and float(qt_bar.get("prev_close") or 0.0) > 0
+        ):
+            # 仅当上一日即为相邻交易日(df 最新日 == last)且昨收与本地上一收盘偏差 > 0.4% 时判定为除权除息
+            if (df.empty or str(df["date"].iloc[-1])[:10] == str(last)[:10]) and (
+                abs(float(qt_bar["prev_close"]) - old_last_close) / old_last_close > 0.004
+            ):
+                need_full_qfq = True
+        if need_full_qfq:
+            full_start = str(start_date).replace("-", "")[:8]
+            try:
+                with db.get_conn() as _conn_min:
+                    _r_min = _conn_min.execute(
+                        "SELECT MIN(date) FROM daily_kline WHERE code=?", (code,)
+                    ).fetchone()
+                    if _r_min and _r_min[0]:
+                        db_min_s = str(_r_min[0]).replace("-", "")[:8]
+                        if db_min_s < full_start:
+                            full_start = db_min_s
+            except Exception:
+                pass
+            full_df = _fetch_daily_raw(sina_symbol, full_start, adjust)
+            if full_df is not None and not full_df.empty:
+                df = full_df.dropna(subset=["close"]).reset_index(drop=True)
+                do_append = False
+
     # 若有当日实时/收盘快照 qt_bar，且日期新于或等于 newfqkline 最后一天，合并进来
     if qt_bar and not qt_bar.get("suspended") and qt_bar.get("date") and qt_bar.get("close", 0) > 0:
-        q_row = pd.DataFrame([{
-            "date": qt_bar["date"],
-            "open": qt_bar["open"],
-            "high": qt_bar["high"],
-            "low": qt_bar["low"],
-            "close": qt_bar["close"],
-            "volume": qt_bar["volume"],
-            "amount": qt_bar["amount"],
-        }])
-        if df.empty:
-            df = q_row
-        else:
-            df = pd.concat([df[df["date"] != qt_bar["date"]], q_row], ignore_index=True)
-            df = df.sort_values("date").reset_index(drop=True)
+        can_merge_qt = True
+        if not df.empty and float(qt_bar.get("prev_close") or 0.0) > 0:
+            last_bar_d = str(df["date"].iloc[-1])[:10]
+            last_bar_c = float(df["close"].iloc[-1])
+            if str(qt_bar["date"])[:10] > last_bar_d and last_bar_c > 0:
+                if abs(float(qt_bar["prev_close"]) - last_bar_c) / last_bar_c > 0.004:
+                    can_merge_qt = False
+        if can_merge_qt:
+            q_row = pd.DataFrame([{
+                "date": qt_bar["date"],
+                "open": qt_bar["open"],
+                "high": qt_bar["high"],
+                "low": qt_bar["low"],
+                "close": qt_bar["close"],
+                "volume": qt_bar["volume"],
+                "amount": qt_bar["amount"],
+            }])
+            if df.empty:
+                df = q_row
+            else:
+                df = pd.concat([df[df["date"] != qt_bar["date"]], q_row], ignore_index=True)
+                df = df.sort_values("date").reset_index(drop=True)
 
     if df.empty:
         return _done(pd.DataFrame()) if do_append else pd.DataFrame()
@@ -641,7 +702,7 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
 
 
 def update_index_kline(index_code: str = "sh000001",
-                       start_date: str = "20210101") -> pd.DataFrame:
+                       start_date: str = "20150601") -> pd.DataFrame:
     """
     拉取大盘指数日线并存库,用于"大盘趋势过滤"。
     默认上证综指 sh000001。优先直接抓腾讯 newfqkline(0.5秒完成,含最新交易日),
@@ -675,6 +736,188 @@ def update_index_kline(index_code: str = "sh000001",
     df = df.dropna(subset=["close"]).reset_index(drop=True)
     db.save_index_kline(index_code, df)
     return db.load_index_kline(index_code)
+
+
+def backfill_historical_klines(
+    target_start: str = "20150601",
+    max_workers: int = 20,
+    include_delisted_from_pit: bool = True,
+    progress_cb=None,
+) -> dict:
+    """
+    极速无断层回补全市场历史前复权日线至 target_start（默认 2015-06-01，供 2016~2026 十年滚动训练）：
+      1) 先查询本地每只股票最早日期 min_date 与当日收盘价 first_close；
+      2) 仅拉取 <= min_date + 5天 的历史前缀窗口：
+         - 若首窗无更早数据（即 2021 年后上市次新股），仅需 1 次请求即跳过；
+         - 严格核对 min_date 重叠日前复权收盘价偏差：<=0.4% 则直接批量补齐更早历史，
+           >0.4%（期间发生过除权但未全量重拉）则自动拉取 target_start~今日 全量前复权序列无缝替换，杜绝 2021-01-04 复权断层；
+      3) 可选纳入 pit_financials 中曾上市后退市的沪深代码（抗幸存者偏差）。
+    """
+    start_dt = _as_date(target_start)
+    start_iso = start_dt.isoformat()
+
+    min_info: dict[str, tuple[str, float]] = {}
+    stock_codes_set: set[str] = set()
+    pit_delisted: dict[str, str] = {}
+    with db.get_conn() as conn:
+        for c, d, cls in conn.execute(
+            """
+            SELECT k.code, k.date, k.close
+            FROM daily_kline k
+            JOIN (SELECT code, MIN(date) AS min_d FROM daily_kline GROUP BY code) m
+              ON k.code = m.code AND k.date = m.min_d
+            """
+        ).fetchall():
+            cs = str(c).zfill(6)
+            min_info[cs] = (str(d)[:10], float(cls or 0.0))
+        for (c,) in conn.execute("SELECT code FROM stock_list").fetchall():
+            stock_codes_set.add(str(c).zfill(6))
+        if include_delisted_from_pit:
+            try:
+                for c, bname in conn.execute(
+                    "SELECT code, MAX(board_name) FROM pit_financials WHERE report_date <= '2020-12-31' GROUP BY code"
+                ).fetchall():
+                    cs = str(c).zfill(6)
+                    if cs.startswith(("00", "30", "60", "68")) and cs not in stock_codes_set:
+                        pit_delisted[cs] = str(bname or "退市历史样本")
+            except Exception:
+                pass
+
+    all_targets: list[str] = []
+    for c in sorted(stock_codes_set | set(pit_delisted.keys())):
+        if not c.startswith(("00", "30", "60", "68")):
+            continue
+        md = min_info.get(c, ("9999-12-31", 0.0))[0]
+        if md <= "2016-01-15":
+            continue
+        all_targets.append(c)
+
+    if not all_targets:
+        return {"targets": 0, "prepended_stocks": 0, "full_refreshed": 0, "post_2021_ipo": 0, "rows_inserted": 0}
+
+    def _pull_one(code: str):
+        sym = _to_sina_symbol(code)
+        if code not in min_info:
+            # 退市或尚未入库的历史样本：拉取 start_dt ~ 2024-12-31
+            ends = _window_ends(start_dt, date(2024, 12, 31))
+            rows = []
+            for end_d in ends:
+                part = _tx_window(sym, end_d, "qfq", limit=640)
+                if part:
+                    rows.extend(part)
+            df = _bars_to_df(rows, start_dt)
+            if df.empty:
+                return ("empty", code, None)
+            return ("new_code", code, df)
+
+        min_d_str, first_c = min_info[code]
+        anchor_end = _as_date(min_d_str) + timedelta(days=7)
+        try:
+            first_win = _tx_window(sym, anchor_end, "qfq", limit=640)
+        except Exception:
+            return ("err", code, None)
+        if not first_win:
+            return ("ipo_after", code, None)
+        df0 = _bars_to_df(first_win, start_dt)
+        if df0.empty or str(df0["date"].iloc[0]) >= min_d_str:
+            return ("ipo_after", code, None)
+
+        # 检查 min_d_str 重叠日前复权价是否一致
+        ov = df0[df0["date"] == min_d_str]
+        if not ov.empty and first_c > 0:
+            tx_c = float(ov["close"].iloc[-1])
+            if abs(tx_c - first_c) / first_c > 0.004:
+                # 发生过未同步的除权调整：拉取 2015-06-01 ~ 今日 全量前复权序列无缝替换
+                full_df = _fetch_tx(sym, target_start, "qfq")
+                if full_df is not None and not full_df.empty:
+                    return ("full_replace", code, full_df)
+
+        rows = list(first_win)
+        earliest = _as_date(str(df0["date"].iloc[0]))
+        last_len = len(first_win)
+        for _ in range(6):
+            if earliest <= start_dt or last_len < 600:
+                break
+            cur_end = earliest + timedelta(days=15)
+            need_lim = 640 if (cur_end - start_dt).days > 450 else min(640, max(120, (cur_end - start_dt).days))
+            try:
+                part = _tx_window(sym, cur_end, "qfq", limit=need_lim)
+            except Exception:
+                break
+            if not part:
+                break
+            rows.extend(part)
+            last_len = len(part)
+            p_first = str(part[0][0])[:10] if isinstance(part[0], (list, tuple)) and part[0] else "9999-12-31"
+            if p_first <= start_iso:
+                break
+            try:
+                earliest = _as_date(p_first)
+            except Exception:
+                break
+
+        hist_df = _bars_to_df(rows, start_dt)
+        hist_df = hist_df[hist_df["date"] < min_d_str]
+        if hist_df.empty:
+            return ("ipo_after", code, None)
+        return ("prepend", code, hist_df)
+
+    stats = {
+        "targets": len(all_targets),
+        "prepended_stocks": 0,
+        "full_refreshed": 0,
+        "delisted_added": 0,
+        "post_2021_ipo": 0,
+        "rows_inserted": 0,
+    }
+    batch_prepend: list[tuple] = []
+
+    def _flush_batches():
+        nonlocal batch_prepend
+        if not batch_prepend:
+            return
+        with _DB_LOCK:
+            with db.get_conn() as conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO daily_kline (code, date, open, high, low, close, volume, amount) VALUES (?,?,?,?,?,?,?,?)",
+                    batch_prepend,
+                )
+        batch_prepend = []
+
+    done_cnt = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(_pull_one, c): c for c in all_targets}
+        for fut in as_completed(futs):
+            done_cnt += 1
+            try:
+                kind, code, df_res = fut.result()
+            except Exception:
+                continue
+            if kind == "ipo_after":
+                stats["post_2021_ipo"] += 1
+            elif kind == "prepend" and df_res is not None:
+                stats["prepended_stocks"] += 1
+                stats["rows_inserted"] += len(df_res)
+                for r in df_res.itertuples(index=False):
+                    batch_prepend.append((code, r.date, float(r.open), float(r.high), float(r.low), float(r.close), float(r.volume), float(r.amount)))
+            elif kind == "new_code" and df_res is not None:
+                stats["delisted_added"] += 1
+                stats["rows_inserted"] += len(df_res)
+                for r in df_res.itertuples(index=False):
+                    batch_prepend.append((code, r.date, float(r.open), float(r.high), float(r.low), float(r.close), float(r.volume), float(r.amount)))
+            elif kind == "full_replace" and df_res is not None:
+                stats["full_refreshed"] += 1
+                stats["rows_inserted"] += len(df_res)
+                with _DB_LOCK:
+                    db.save_kline(code, df_res)
+
+            if len(batch_prepend) >= 80_000:
+                _flush_batches()
+            if progress_cb and done_cnt % 250 == 0:
+                progress_cb(f"历史K线回补进度: {done_cnt}/{len(all_targets)} (已补 {stats['prepended_stocks']} 只, 新增K线 {stats['rows_inserted']:,} 根)")
+
+    _flush_batches()
+    return stats
 
 
 def _fetch_one_industry(code: str) -> str:
@@ -2015,7 +2258,13 @@ def update_capital_flow_batch(codes: list[str] = None, progress_cb=None) -> int:
 
 
 _PIT_QUARTERS = (
-    "2020-12-31", "2021-03-31", "2021-06-30", "2021-09-30", "2021-12-31",
+    "2015-12-31",
+    "2016-03-31", "2016-06-30", "2016-09-30", "2016-12-31",
+    "2017-03-31", "2017-06-30", "2017-09-30", "2017-12-31",
+    "2018-03-31", "2018-06-30", "2018-09-30", "2018-12-31",
+    "2019-03-31", "2019-06-30", "2019-09-30", "2019-12-31",
+    "2020-03-31", "2020-06-30", "2020-09-30", "2020-12-31",
+    "2021-03-31", "2021-06-30", "2021-09-30", "2021-12-31",
     "2022-03-31", "2022-06-30", "2022-09-30", "2022-12-31",
     "2023-03-31", "2023-06-30", "2023-09-30", "2023-12-31",
     "2024-03-31", "2024-06-30", "2024-09-30", "2024-12-31",
@@ -2032,7 +2281,7 @@ def _fetch_one_quarter_cpd(q_date: str) -> tuple[list[tuple], list[tuple]]:
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     cols = (
         "SECURITY_CODE,REPORTDATE,NOTICE_DATE,UPDATE_DATE,"
-        "BASIC_EPS,WEIGHTAVG_ROE,YSTZ,SJLTZ,BPS,XSMLL,BOARD_NAME,BOARD_CODE"
+        "BASIC_EPS,DEDUCT_BASIC_EPS,MGJYXJJE,WEIGHTAVG_ROE,YSTZ,SJLTZ,BPS,XSMLL,BOARD_NAME,BOARD_CODE"
     )
     base_params = {
         "sortColumns": "SECURITY_CODE",
@@ -2102,6 +2351,8 @@ def _fetch_one_quarter_cpd(q_date: str) -> tuple[list[tuple], list[tuple]]:
             _fv(it.get("BPS")),
             _fv(it.get("XSMLL")),
             b_name,
+            _fv(it.get("MGJYXJJE")),
+            _fv(it.get("DEDUCT_BASIC_EPS")),
         ))
         if b_name and b_name != "None":
             sub_rows.append((code, b_name, b_code))
@@ -2111,20 +2362,28 @@ def _fetch_one_quarter_cpd(q_date: str) -> tuple[list[tuple], list[tuple]]:
 
 def update_pit_financials_and_subsectors(only_missing: bool = True, progress_cb=None) -> int:
     """
-    同步 2020Q4 ~ 2026Q3 共 24 个季度的历史季报序列 (pit_financials) 与东财二级细分题材板块 (subsector_map)。
-    only_missing=True 时：已入库且行数充足的旧季度自动跳过，仅更新最近 2 个季度。
+    同步 2015Q4 ~ 2026Q3 共 44 个季度的历史季报序列 (pit_financials, 含经营现金流与扣非EPS) 与东财二级细分题材板块 (subsector_map)。
+    only_missing=True 时：已入库且行数与现金流字段完备的旧季度自动跳过，仅更新缺失或最近 2 个季度。
     """
+    db.init_db()
     existing_q = {}
+    existing_ocf_q = {}
     with db.get_conn() as conn:
         try:
-            for r_dt, cnt in conn.execute("SELECT report_date, COUNT(*) FROM pit_financials GROUP BY report_date").fetchall():
+            for r_dt, cnt, ocf_cnt in conn.execute(
+                "SELECT report_date, COUNT(*), COUNT(ocf_ps) FROM pit_financials GROUP BY report_date"
+            ).fetchall():
                 existing_q[str(r_dt)] = int(cnt)
+                existing_ocf_q[str(r_dt)] = int(ocf_cnt or 0)
         except Exception:
             pass
 
     target_qs = []
     for q in _PIT_QUARTERS:
-        if only_missing and existing_q.get(q, 0) >= 3500 and q < "2026-03-31":
+        min_q_rows = 2400 if q < "2018-01-01" else 3500
+        has_rows = existing_q.get(q, 0) >= min_q_rows
+        has_ocf = existing_ocf_q.get(q, 0) >= int(min_q_rows * 0.65)
+        if only_missing and has_rows and has_ocf and q < "2026-03-31":
             continue
         target_qs.append(q)
 
@@ -2469,18 +2728,28 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
             pass
 
     with db.get_conn() as conn:
+        existing_fcols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental)").fetchall()}
         for col in ("pe_hist_pct", "pb_hist_pct", "pe_ind_pct", "peg",
                     "roe_3y_min", "roe_3y_avg", "gm_trend",
                     "growth_streak", "rev_growth_streak", "avg_profit_yoy_3q", "profit_accel",
                     "div_years_5y", "div_avg_5y", "div_min_3y",
-                    "ret_20d", "ret_60d", "ma_bull", "break_high60"):
-            try:
-                conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} REAL")
-            except Exception:
-                pass
+                    "ret_20d", "ret_60d", "ma_bull", "break_high60",
+                    "ocf_ps", "annual_ocf_ps", "deduct_eps", "ocf_to_eps"):
+            if col not in existing_fcols:
+                try:
+                    conn.execute(f"ALTER TABLE fundamental ADD COLUMN {col} REAL")
+                except Exception:
+                    pass
+        existing_pcols = {r[1] for r in conn.execute("PRAGMA table_info(pit_financials)").fetchall()}
+        for _pc in ("ocf_ps", "deduct_eps"):
+            if _pc not in existing_pcols:
+                try:
+                    conn.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} REAL")
+                except Exception:
+                    pass
         f_df = pd.read_sql("SELECT code, pe_ttm, pb, total_mv, roe, debt_ratio FROM fundamental", conn)
         pit_df = pd.read_sql(
-            "SELECT code, report_date, eps, bps, roe, rev_yoy, profit_yoy, gross_margin, board_name "
+            "SELECT code, report_date, eps, bps, roe, rev_yoy, profit_yoy, gross_margin, board_name, ocf_ps, deduct_eps "
             "FROM pit_financials ORDER BY code, report_date",
             conn,
         )
@@ -2632,6 +2901,25 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
         rep_dates = grp["report_date"].dropna().astype(str).tolist()
         latest_rep_dt = rep_dates[-1] if rep_dates else None
 
+        # 经营现金流净额/股 (ocf_ps)、最新年报现金流 (annual_ocf_ps)、最新扣非EPS (deduct_eps) 与年报净现比 (ocf_to_eps)
+        ocf_ser = pd.to_numeric(grp["ocf_ps"], errors="coerce").dropna()
+        latest_ocf_ps = round(float(ocf_ser.iloc[-1]), 4) if not ocf_ser.empty else None
+
+        ann_full = grp[grp["report_date"].astype(str).str.endswith("12-31")]
+        ann_ocf_ser = pd.to_numeric(ann_full["ocf_ps"], errors="coerce").dropna()
+        annual_ocf_ps = round(float(ann_ocf_ser.iloc[-1]), 4) if not ann_ocf_ser.empty else None
+
+        ocf_to_eps = None
+        if not ann_full.empty:
+            last_ann = ann_full.iloc[-1]
+            a_eps = pd.to_numeric(last_ann.get("eps"), errors="coerce")
+            a_ocf = pd.to_numeric(last_ann.get("ocf_ps"), errors="coerce")
+            if pd.notna(a_eps) and pd.notna(a_ocf) and float(a_eps) > 0.03:
+                ocf_to_eps = round(float(np.clip(float(a_ocf) / float(a_eps), -10.0, 15.0)), 2)
+
+        ded_ser = pd.to_numeric(grp["deduct_eps"], errors="coerce").dropna()
+        latest_deduct_eps = round(float(ded_ser.iloc[-1]), 4) if not ded_ser.empty else None
+
         r20, r60, ma_bull, brk60 = tech_map.get(code, (None, None, 0.0, 0.0))
         updates.append((
             pe_hist_pct,
@@ -2655,6 +2943,10 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
             r60,
             ma_bull,
             brk60,
+            latest_ocf_ps,
+            annual_ocf_ps,
+            latest_deduct_eps,
+            ocf_to_eps,
             code,
         ))
 
@@ -2683,7 +2975,11 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
                     ret_20d           = ?,
                     ret_60d           = ?,
                     ma_bull           = ?,
-                    break_high60      = ?
+                    break_high60      = ?,
+                    ocf_ps            = ?,
+                    annual_ocf_ps     = ?,
+                    deduct_eps        = ?,
+                    ocf_to_eps        = ?
                 WHERE code = ?
                 """,
                 updates,

@@ -37,8 +37,56 @@ _GET_QUANT_INFO: Optional[Callable] = None
 
 _POLL_RUNNING = False
 _POLL_THREAD: Optional[threading.Thread] = None
+_AUTO_POLL_ENABLED: bool = True
+_IS_PAPER_TAB_ACTIVE: bool = True
+_ANA_CUR_PARAMS: tuple[str, int, int] = ("paper_account", 2026, 11)
 _CUR_QUOTE: dict = {}
 _CUR_OC_PLAN: list[dict] = []
+_POS_SORT_KEY: Optional[str] = None
+_POS_SORT_ASC: bool = False
+_POS_SKIP_SORT_ONCE: bool = False
+_POS_RENDERED_ORDER: tuple[str, ...] = ()
+_POS_ROW_REFS: dict[str, dict] = {}
+_SUBTABLE_SIGS: dict[str, object] = {}
+_PENDING_SHOW_REFRESH: bool = False
+
+# (列标题, 排序字段名, 宽度权重或固定像素, 是否固定宽度)
+_POS_COL_SPECS: list[tuple[str, Optional[str], float, bool]] = [
+    ("代码", "code", 0.62, False),
+    ("名称", None, 0.78, False),
+    ("持仓总数", "total_qty", 0.66, False),
+    ("今日可卖(T+1)", "avail_qty", 0.84, False),
+    ("成本均价", "avg_cost", 0.64, False),
+    ("最新现价", "last_price", 0.64, False),
+    ("持仓市值", "market_value", 0.80, False),
+    ("浮动盈亏(元)", "unrealized_pnl", 0.80, False),
+    ("盈亏比例%", "pnl_pct", 0.72, False),
+    ("今日盈亏%", "today_pnl_pct", 0.74, False),
+    ("止损线", "stop_loss", 0.60, False),
+    ("目标止盈", "take_profit", 0.64, False),
+    ("建仓日/策略备注", "entry_date", 1.32, False),
+    ("快捷操作", None, 148.0, True),
+]
+
+
+def _on_pos_table_sort(sender, app_data):
+    global _POS_SORT_KEY, _POS_SORT_ASC, _POS_SKIP_SORT_ONCE
+    if _POS_SKIP_SORT_ONCE or not app_data:
+        _POS_SKIP_SORT_ONCE = False
+        return
+    col_id = app_data[0][0]
+    if not dpg.does_item_exist(col_id):
+        return
+    ud = dpg.get_item_user_data(col_id)
+    if not ud or not ud[1]:
+        return
+    _, s_key = ud
+    if _POS_SORT_KEY == s_key:
+        _POS_SORT_ASC = not _POS_SORT_ASC
+    else:
+        _POS_SORT_KEY = s_key
+        _POS_SORT_ASC = (s_key in ("code", "entry_date"))
+    refresh_ui()
 
 
 def _dispatch_ui(fn):
@@ -53,6 +101,9 @@ def mount(
     on_trade_changed: Optional[Callable] = None,
     post_ui: Optional[Callable] = None,
     get_quant_info: Optional[Callable] = None,
+    section_heights: Optional[dict] = None,
+    add_drag_handle: Optional[Callable] = None,
+    on_reset_layout: Optional[Callable] = None,
 ):
     """在主界面『模拟实盘交易』标签页内挂载完整模拟交易工作台。"""
     global _ON_PICK_CODE, _ON_TRADE_CHANGED, _POST_UI, _GET_QUANT_INFO
@@ -60,6 +111,7 @@ def mount(
     _ON_TRADE_CHANGED = on_trade_changed
     _POST_UI = post_ui
     _GET_QUANT_INFO = get_quant_info
+    sh = section_heights if isinstance(section_heights, dict) else {}
 
     acc = pb.get_account_summary()
 
@@ -122,7 +174,7 @@ def mount(
         )
         ui_icons.add_icon("shield", size=18)
         dpg.add_button(
-            label="16大实盘验收自检",
+            label="18大实盘验收自检",
             tag="pt_ap_chaos_btn",
             width=134, height=24,
             callback=lambda: _on_run_chaos_selftest(),
@@ -203,19 +255,38 @@ def mount(
             ui_icons.add_icon("chart_up", size=18)
             dpg.add_text("五档盘口与主力博弈: 暂无数据", tag="pt_orderbook_detail_lbl", color=(155, 215, 255))
 
-    # ---- 4. 持仓表 + 委托挂单/历史成交 Tab ----
+    # ---- 4. 持仓表 (支持上下拖拽分隔条自由调整高度 + 点击表头排序 + 实时今日盈亏比例) + 委托挂单/历史成交 Tab ----
     with dpg.group(horizontal=True):
         ui_icons.add_icon("coin", size=18)
-        dpg.add_text("当前模拟持仓 (单击代码查看K线买卖点标记 B/S · 盘中实时计算浮动盈亏与止损线)", color=(130, 220, 165))
+        dpg.add_text("当前模拟持仓 (单击代码查看K线买卖点标记 B/S · 上下拖动列表底部横条可调整列表高度)", color=(130, 220, 165))
+        dpg.add_text("", tag="pt_pos_today_summary_lbl", color=GOLD)
+        if on_reset_layout is not None:
+            dpg.add_button(
+                label="恢复默认高度", width=88, height=20,
+                callback=on_reset_layout,
+            )
     with dpg.table(
         tag="pt_pos_table", header_row=True, resizable=True,
-        policy=dpg.mvTable_SizingStretchProp, height=215, scrollY=True, freeze_rows=1,
+        policy=dpg.mvTable_SizingStretchProp,
+        height=int(sh.get("pt_pos_table", 285)),
+        scrollY=True, freeze_rows=1,
+        sortable=True, sort_tristate=False, callback=_on_pos_table_sort,
     ):
-        for col in (
-            "代码", "名称", "持仓总数", "今日可卖(T+1)", "成本均价", "最新现价",
-            "持仓市值", "浮动盈亏(元)", "盈亏比例%", "止损线", "目标止盈", "建仓日/策略备注", "快捷操作",
-        ):
-            dpg.add_table_column(label=col)
+        for idx_c, (col_lbl, s_key, col_w, is_fixed) in enumerate(_POS_COL_SPECS):
+            if is_fixed:
+                dpg.add_table_column(
+                    label=col_lbl, tag=f"pt_pos_col_{idx_c}",
+                    width_fixed=True, init_width_or_weight=col_w,
+                    no_sort=True, user_data=(col_lbl, None),
+                )
+            else:
+                dpg.add_table_column(
+                    label=col_lbl, tag=f"pt_pos_col_{idx_c}",
+                    width_stretch=True, init_width_or_weight=col_w,
+                    no_sort=(s_key is None), user_data=(col_lbl, s_key),
+                )
+    if add_drag_handle is not None:
+        add_drag_handle("pt_pos_table")
 
     with dpg.tab_bar(tag="pt_bottom_tabs"):
         with dpg.tab(label="委托与挂单记录 (支持撤单与盘中自动撮合)", tag="pt_tab_orders"):
@@ -257,10 +328,11 @@ def mount(
                 dpg.add_combo(
                     [
                         "当前模拟实盘账户 (自建仓日起)",
+                        "60日V4策略全历史复盘 (2021~2026 · 100万映射)",
                         "10日量化策略全历史复盘 (2021~2026 · 100万映射)",
                     ],
                     default_value="当前模拟实盘账户 (自建仓日起)",
-                    width=275,
+                    width=285,
                     tag="pt_ana_src_combo",
                     callback=lambda s, a: _render_account_analysis_panel(),
                 )
@@ -837,8 +909,68 @@ def _on_reset_account():
 
 
 def _on_toggle_auto_poll(sender, app_data):
-    if bool(app_data):
+    global _AUTO_POLL_ENABLED
+    _AUTO_POLL_ENABLED = bool(app_data)
+    if _AUTO_POLL_ENABLED:
         _start_auto_poll_if_needed()
+
+
+def set_tab_active(is_active: bool):
+    """由主窗口标签切换回调在主线程更新当前是否处于『模拟实盘交易』页（后台轮询线程零 DPG 调用读取）。"""
+    global _IS_PAPER_TAB_ACTIVE, _PENDING_SHOW_REFRESH
+    _IS_PAPER_TAB_ACTIVE = bool(is_active)
+    if _IS_PAPER_TAB_ACTIVE and _PENDING_SHOW_REFRESH:
+        _PENDING_SHOW_REFRESH = False
+        threading.Thread(
+            target=lambda: _dispatch_ui(lambda snap=_collect_ui_payload(): refresh_ui(payload=snap)),
+            daemon=True,
+        ).start()
+
+
+def on_tab_activated():
+    set_tab_active(True)
+
+
+def _read_ana_ui_params() -> tuple[str, int, int]:
+    """读取主线程同步缓存的账户分析报告参数（纯 Python 读取，零跨线程 DPG C++ 调用）。"""
+    return _ANA_CUR_PARAMS
+
+
+def _collect_ui_payload() -> dict:
+    """在后台工作线程一次性完成全部 SQLite 查询与分析报表聚合，彻底解放 DearPyGui 主渲染线程！"""
+    positions = pb.get_positions()
+    acc = pb.get_account_summary(positions=positions)
+    orders = pb.get_orders(limit=100)
+    trades = pb.get_trades(limit=500)
+    try:
+        ap_st = ap.get_autopilot_status(log_limit=40)
+    except Exception:
+        ap_st = None
+    try:
+        nav_res = pb.get_nav_history_records(limit=60)
+        ab_res = pb.get_ab_attribution_report(horizon=0, refresh_live=False)
+    except Exception:
+        nav_res, ab_res = None, None
+    try:
+        src_mode, yr, mo = _read_ana_ui_params()
+        ana_rep = pb.get_account_analysis_report(
+            source_mode=src_mode, year=yr, month=mo,
+            acc=acc, positions=positions, trades=trades,
+        )
+        ana_params = (src_mode, yr, mo)
+    except Exception:
+        ana_rep, ana_params = None, None
+    return {
+        "positions": positions,
+        "acc": acc,
+        "orders": orders,
+        "trades": trades[:120],
+        "ap_st": ap_st,
+        "nav_res": nav_res,
+        "ab_res": ab_res,
+        "ana_rep": ana_rep,
+        "ana_params": ana_params,
+    }
 
 
 def _start_auto_poll_if_needed():
@@ -848,19 +980,20 @@ def _start_auto_poll_if_needed():
     _POLL_RUNNING = True
 
     def loop():
-        global _POLL_RUNNING
+        global _POLL_RUNNING, _PENDING_SHOW_REFRESH
         last_ver = pb.get_state_version()
         last_quote_poll = time.monotonic()
         while True:
             time.sleep(1.2)
             try:
-                # 1) 秒级感知外部 MCP / Agent 进程写入的交易状态变更，立即同步桌面 UI 与 K 线买卖点
+                # 1) 秒级感知外部 MCP / Agent 进程写入的交易状态变更，后台预取数据后投递 UI
                 cur_ver = pb.get_state_version()
                 if cur_ver != last_ver:
                     last_ver = cur_ver
+                    snap = _collect_ui_payload()
 
-                    def _sync_ext():
-                        refresh_ui()
+                    def _sync_ext(s=snap):
+                        refresh_ui(payload=s)
                         if _ON_TRADE_CHANGED:
                             _ON_TRADE_CHANGED(None)
 
@@ -870,22 +1003,28 @@ def _start_auto_poll_if_needed():
                 now_m = time.monotonic()
                 if (now_m - last_quote_poll) >= 4.8:
                     last_quote_poll = now_m
-                    if dpg.does_item_exist("pt_auto_poll_cb") and not bool(dpg.get_value("pt_auto_poll_cb")):
+                    if not _AUTO_POLL_ENABLED:
                         continue
                     evs = pb.poll_and_match()
                     ap_evs = ap.check_and_step_autopilot()
                     all_evs = list(evs or []) + list(ap_evs or [])
                     last_ver = pb.get_state_version()
                     if all_evs:
-                        def _notify(msgs=all_evs):
+                        snap = _collect_ui_payload()
+
+                        def _notify(msgs=all_evs, s=snap):
                             if dpg.does_item_exist("pt_status_bar"):
                                 dpg.set_value("pt_status_bar", "  |  ".join(msgs))
-                            refresh_ui()
+                            refresh_ui(payload=s)
                             if _ON_TRADE_CHANGED:
                                 _ON_TRADE_CHANGED(None)
+
                         _dispatch_ui(_notify)
+                    elif _IS_PAPER_TAB_ACTIVE:
+                        snap = _collect_ui_payload()
+                        _dispatch_ui(lambda s=snap: refresh_ui(payload=s))
                     else:
-                        _dispatch_ui(refresh_ui)
+                        _PENDING_SHOW_REFRESH = True
             except Exception:
                 pass
 
@@ -894,16 +1033,17 @@ def _start_auto_poll_if_needed():
 
 
 def trigger_poll_and_refresh(manual: bool = False):
-    """后台立即执行一次盘口刷新与挂单撮合，然后刷新模拟交易面板。"""
+    """后台立即执行一次盘口刷新与挂单撮合，并在后台预组装数据后无阻塞刷新面板。"""
     def worker():
         evs = pb.poll_and_match()
+        snap = _collect_ui_payload()
 
-        def _done():
+        def _done(s=snap):
             if evs and dpg.does_item_exist("pt_status_bar"):
                 dpg.set_value("pt_status_bar", "  |  ".join(evs))
             elif manual and dpg.does_item_exist("pt_status_bar"):
                 dpg.set_value("pt_status_bar", f"[√] 已同步最新实时盘口并完成挂单撮合巡检 ({time.strftime('%H:%M:%S')})")
-            refresh_ui()
+            refresh_ui(payload=s)
             if evs and _ON_TRADE_CHANGED:
                 _ON_TRADE_CHANGED(None)
 
@@ -912,15 +1052,37 @@ def trigger_poll_and_refresh(manual: bool = False):
     threading.Thread(target=worker, daemon=True).start()
 
 
-def refresh_ui():
-    """刷新模拟账户 HUD、持仓表、委托挂单表与历史成交流水表。"""
+def refresh_ui(payload: Optional[dict] = None):
+    """
+    零卡顿刷新模拟账户 HUD、持仓表、委托挂单表、历史流水与分析报告：
+      1) 定时轮询数据全部在后台线程预取 (payload)，主渲染线程 0 数据库/文件 IO；
+      2) 持仓表在标的顺序未变时原地 set_value 更新单元格（0 控件销毁重建，不打断滚动/悬停/点击）；
+      3) 委托/成交/值守日志/净值归因等大表按内容签名增量比对，无变动时 0ms 跳过重建。
+    """
+    global _POS_SKIP_SORT_ONCE, _POS_RENDERED_ORDER
     if not dpg.does_item_exist("pt_hud_total_asset"):
         return
 
-    acc = pb.get_account_summary()
-    positions = pb.get_positions()
-    orders = pb.get_orders(limit=100)
-    trades = pb.get_trades(limit=120)
+    if payload is None:
+        positions = pb.get_positions()
+        acc = pb.get_account_summary(positions=positions)
+        orders = pb.get_orders(limit=100)
+        trades = pb.get_trades(limit=120)
+        ap_st = None
+        nav_res = None
+        ab_res = None
+        ana_rep = None
+        ana_params = None
+    else:
+        positions = payload["positions"]
+        acc = payload["acc"]
+        orders = payload["orders"]
+        trades = payload["trades"]
+        ap_st = payload.get("ap_st")
+        nav_res = payload.get("nav_res")
+        ab_res = payload.get("ab_res")
+        ana_rep = payload.get("ana_rep")
+        ana_params = payload.get("ana_params")
 
     # 1) 更新 HUD 6 格看板
     dpg.set_value("pt_hud_total_asset", f"{acc['total_asset']:,.2f} 元  (本金 {acc['init_capital']/1e4:.0f}万)")
@@ -942,135 +1104,245 @@ def refresh_ui():
     dpg.set_value("pt_hud_total_ret", f"{t_pnl:+,.0f} ({t_ret:+.2f}% | 今日 {d_ret:+.2f}%)")
     dpg.configure_item("pt_hud_total_ret", color=RED if t_pnl > 0 else (GREEN if t_pnl < 0 else GRAY))
 
-    # 2) 渲染当前持仓表
+    # 2) 渲染当前持仓表（支持原地无闪烁更新单元格 + 表头排序）
+    if dpg.does_item_exist("pt_pos_today_summary_lbl"):
+        tot_td_pnl = sum(float(p.get("today_pnl", 0.0)) for p in positions)
+        tot_mkt_v = sum(float(p.get("market_value", 0.0)) for p in positions)
+        tot_td_base = tot_mkt_v - tot_td_pnl
+        tot_td_pct = (tot_td_pnl / tot_td_base * 100.0) if tot_td_base > 0 else 0.0
+        td_sum_col = RED if tot_td_pnl > 0 else (GREEN if tot_td_pnl < 0 else GRAY)
+        dpg.set_value(
+            "pt_pos_today_summary_lbl",
+            f"  |  今日持仓盈亏: {tot_td_pnl:+,.2f} 元 ({tot_td_pct:+.2f}%)" if positions else "",
+        )
+        dpg.configure_item("pt_pos_today_summary_lbl", color=td_sum_col)
+
     if dpg.does_item_exist("pt_pos_table"):
-        for r_id in dpg.get_item_children("pt_pos_table", 1) or []:
-            dpg.delete_item(r_id)
-        for p in positions:
-            code = p["code"]
-            nm = p["name"]
-            is_etf = p["asset_type"] == "etf"
-            p_fmt = ".3f" if is_etf else ".2f"
-            upnl = p["unrealized_pnl"]
-            ppct = p["pnl_pct"]
-            p_col = RED if upnl > 0 else (GREEN if upnl < 0 else GRAY)
-            t1_tag = "T+0可卖" if pb.is_t0_etf(code) else (
-                f"{p['avail_qty']} (锁{p['locked_today_qty']})" if p["locked_today_qty"] > 0 else str(p["avail_qty"])
+        sort_sig = (_POS_SORT_KEY, _POS_SORT_ASC)
+        if _SUBTABLE_SIGS.get("pos_sort_hdr") != sort_sig:
+            _SUBTABLE_SIGS["pos_sort_hdr"] = sort_sig
+            _POS_SKIP_SORT_ONCE = True
+            for idx_c, (col_lbl, s_key, _, _) in enumerate(_POS_COL_SPECS):
+                ctag = f"pt_pos_col_{idx_c}"
+                if dpg.does_item_exist(ctag):
+                    arrow = (" ▲" if _POS_SORT_ASC else " ▼") if (_POS_SORT_KEY and s_key == _POS_SORT_KEY) else ""
+                    dpg.configure_item(ctag, label=col_lbl + arrow)
+            _POS_SKIP_SORT_ONCE = False
+
+        pos_sorted = list(positions)
+        if _POS_SORT_KEY:
+            pos_sorted.sort(
+                key=lambda x: (x.get(_POS_SORT_KEY) is None, x.get(_POS_SORT_KEY, 0)),
+                reverse=not _POS_SORT_ASC,
             )
-            with dpg.table_row(parent="pt_pos_table"):
-                sel = dpg.add_selectable(
-                    label=code, span_columns=False, user_data=code,
-                    callback=lambda s, a, u: load_symbol_into_ticket(u),
+
+        new_order = tuple(p["code"] for p in pos_sorted)
+        existing_rows = dpg.get_item_children("pt_pos_table", 1) or []
+        can_reuse_pos = (
+            new_order == _POS_RENDERED_ORDER
+            and len(existing_rows) == len(pos_sorted)
+            and all(c in _POS_ROW_REFS and dpg.does_item_exist(_POS_ROW_REFS[c]["last_price"]) for c in new_order)
+        )
+
+        if not can_reuse_pos:
+            for r_id in existing_rows:
+                dpg.delete_item(r_id)
+            _POS_ROW_REFS.clear()
+            for p in pos_sorted:
+                code = p["code"]
+                nm = p["name"]
+                is_etf = p["asset_type"] == "etf"
+                p_fmt = ".3f" if is_etf else ".2f"
+                upnl = p["unrealized_pnl"]
+                ppct = p["pnl_pct"]
+                td_pnl = float(p.get("today_pnl", 0.0))
+                td_pct = float(p.get("today_pnl_pct", 0.0))
+                prev_c = float(p.get("prev_close", 0.0))
+                p_col = RED if upnl > 0 else (GREEN if upnl < 0 else GRAY)
+                td_col = RED if td_pct > 0 else (GREEN if td_pct < 0 else (RED if td_pnl > 0 else (GREEN if td_pnl < 0 else GRAY)))
+                t1_tag = "T+0可卖" if pb.is_t0_etf(code) else (
+                    f"{p['avail_qty']} (锁{p['locked_today_qty']})" if p["locked_today_qty"] > 0 else str(p["avail_qty"])
                 )
-                dpg.bind_item_theme(sel, "row_hover")
-                sel_nm = dpg.add_selectable(
-                    label=nm[:10], span_columns=False, user_data=code,
-                    callback=lambda s, a, u: load_symbol_into_ticket(u),
+                with dpg.table_row(parent="pt_pos_table"):
+                    sel = dpg.add_selectable(
+                        label=code, span_columns=False, user_data=code,
+                        callback=lambda s, a, u: load_symbol_into_ticket(u),
+                    )
+                    dpg.bind_item_theme(sel, "row_hover")
+                    sel_nm = dpg.add_selectable(
+                        label=nm[:10], span_columns=False, user_data=code,
+                        callback=lambda s, a, u: load_symbol_into_ticket(u),
+                    )
+                    dpg.bind_item_theme(sel_nm, "row_hover")
+                    w_qty = dpg.add_text(f"{p['total_qty']:,}")
+                    w_t1 = dpg.add_text(t1_tag, color=GOLD if p["locked_today_qty"] > 0 else BLUE)
+                    w_cost = dpg.add_text(f"{p['avg_cost']:{p_fmt}}")
+                    w_lp = dpg.add_text(f"{p['last_price']:{p_fmt}}", color=td_col if prev_c > 0 else p_col)
+                    w_mv = dpg.add_text(f"{p['market_value']:,.2f}")
+                    w_upnl = dpg.add_text(f"{upnl:+,.2f}", color=p_col)
+                    w_ppct = dpg.add_text(f"{ppct:+.2f}%", color=p_col)
+                    w_tdpct = dpg.add_text(f"{td_pct:+.2f}%", color=td_col)
+                    with dpg.tooltip(w_tdpct):
+                        w_tdtip = dpg.add_text(
+                            f"【{code} {nm}】今日盈亏明细\n"
+                            f"· 今日盈亏比例: {td_pct:+.2f}%\n"
+                            f"· 今日盈亏金额: {td_pnl:+,.2f} 元\n"
+                            f"· 昨收基准价: {prev_c:{p_fmt}}  →  最新现价: {p['last_price']:{p_fmt}}"
+                        )
+                    w_sl = dpg.add_text(f"{p['stop_loss']:.2f}" if p["stop_loss"] > 0 else "—", color=GREEN)
+                    w_tp = dpg.add_text(f"{p['take_profit']:.2f}" if p["take_profit"] > 0 else "—", color=RED)
+                    w_note = dpg.add_text(f"{p['entry_date']} {p['note'][:12]}", color=GRAY)
+                    with dpg.group(horizontal=True):
+                        dpg.add_button(
+                            label="看K线", width=46, height=22, user_data=code,
+                            callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
+                        )
+                        b_add = dpg.add_button(
+                            label="加仓", width=42, height=22, user_data=(code, nm, p["last_price"], p["stop_loss"], p["take_profit"]),
+                            callback=lambda s, a, u: open_quick_order(u[0], "BUY", price=u[2], stop_loss=u[3], take_profit=u[4], name=u[1], reason="持仓加仓"),
+                        )
+                        b_sell = dpg.add_button(
+                            label="卖出", width=42, height=22, user_data=(code, nm, p["last_price"]),
+                            callback=lambda s, a, u: open_quick_order(u[0], "SELL", price=u[2], name=u[1], reason="手动平仓"),
+                        )
+                    _POS_ROW_REFS[code] = {
+                        "nm": sel_nm, "qty": w_qty, "t1": w_t1, "cost": w_cost,
+                        "last_price": w_lp, "mv": w_mv, "upnl": w_upnl, "ppct": w_ppct,
+                        "tdpct": w_tdpct, "tdtip": w_tdtip, "sl": w_sl, "tp": w_tp,
+                        "note": w_note, "b_add": b_add, "b_sell": b_sell,
+                    }
+            _POS_RENDERED_ORDER = new_order
+        else:
+            for p in pos_sorted:
+                code = p["code"]
+                rf = _POS_ROW_REFS[code]
+                nm = p["name"]
+                is_etf = p["asset_type"] == "etf"
+                p_fmt = ".3f" if is_etf else ".2f"
+                upnl = p["unrealized_pnl"]
+                ppct = p["pnl_pct"]
+                td_pnl = float(p.get("today_pnl", 0.0))
+                td_pct = float(p.get("today_pnl_pct", 0.0))
+                prev_c = float(p.get("prev_close", 0.0))
+                p_col = RED if upnl > 0 else (GREEN if upnl < 0 else GRAY)
+                td_col = RED if td_pct > 0 else (GREEN if td_pct < 0 else (RED if td_pnl > 0 else (GREEN if td_pnl < 0 else GRAY)))
+                t1_tag = "T+0可卖" if pb.is_t0_etf(code) else (
+                    f"{p['avail_qty']} (锁{p['locked_today_qty']})" if p["locked_today_qty"] > 0 else str(p["avail_qty"])
                 )
-                dpg.bind_item_theme(sel_nm, "row_hover")
-                dpg.add_text(f"{p['total_qty']:,}")
-                dpg.add_text(t1_tag, color=GOLD if p["locked_today_qty"] > 0 else BLUE)
-                dpg.add_text(f"{p['avg_cost']:{p_fmt}}")
-                dpg.add_text(f"{p['last_price']:{p_fmt}}", color=p_col)
-                dpg.add_text(f"{p['market_value']:,.2f}")
-                dpg.add_text(f"{upnl:+,.2f}", color=p_col)
-                dpg.add_text(f"{ppct:+.2f}%", color=p_col)
-                dpg.add_text(f"{p['stop_loss']:.2f}" if p["stop_loss"] > 0 else "—", color=GREEN)
-                dpg.add_text(f"{p['take_profit']:.2f}" if p["take_profit"] > 0 else "—", color=RED)
-                dpg.add_text(f"{p['entry_date']} {p['note'][:12]}", color=GRAY)
-                with dpg.group(horizontal=True):
-                    dpg.add_button(
-                        label="看K线", width=46, height=22, user_data=code,
+                dpg.set_value(rf["qty"], f"{p['total_qty']:,}")
+                dpg.set_value(rf["t1"], t1_tag)
+                dpg.configure_item(rf["t1"], color=GOLD if p["locked_today_qty"] > 0 else BLUE)
+                dpg.set_value(rf["cost"], f"{p['avg_cost']:{p_fmt}}")
+                dpg.set_value(rf["last_price"], f"{p['last_price']:{p_fmt}}")
+                dpg.configure_item(rf["last_price"], color=td_col if prev_c > 0 else p_col)
+                dpg.set_value(rf["mv"], f"{p['market_value']:,.2f}")
+                dpg.set_value(rf["upnl"], f"{upnl:+,.2f}")
+                dpg.configure_item(rf["upnl"], color=p_col)
+                dpg.set_value(rf["ppct"], f"{ppct:+.2f}%")
+                dpg.configure_item(rf["ppct"], color=p_col)
+                dpg.set_value(rf["tdpct"], f"{td_pct:+.2f}%")
+                dpg.configure_item(rf["tdpct"], color=td_col)
+                dpg.set_value(
+                    rf["tdtip"],
+                    f"【{code} {nm}】今日盈亏明细\n"
+                    f"· 今日盈亏比例: {td_pct:+.2f}%\n"
+                    f"· 今日盈亏金额: {td_pnl:+,.2f} 元\n"
+                    f"· 昨收基准价: {prev_c:{p_fmt}}  →  最新现价: {p['last_price']:{p_fmt}}",
+                )
+                dpg.set_value(rf["sl"], f"{p['stop_loss']:.2f}" if p["stop_loss"] > 0 else "—")
+                dpg.set_value(rf["tp"], f"{p['take_profit']:.2f}" if p["take_profit"] > 0 else "—")
+                dpg.set_value(rf["note"], f"{p['entry_date']} {p['note'][:12]}")
+                dpg.configure_item(rf["b_add"], user_data=(code, nm, p["last_price"], p["stop_loss"], p["take_profit"]))
+                dpg.configure_item(rf["b_sell"], user_data=(code, nm, p["last_price"]))
+
+    # 3) 渲染委托与挂单表（签名未变时 0ms 跳过重建）
+    if dpg.does_item_exist("pt_order_table"):
+        ord_sig = tuple((o["order_id"], o["status"], o["filled_qty"], o["filled_price"]) for o in orders)
+        has_ord_dom = bool(dpg.get_item_children("pt_order_table", 1)) or not orders
+        if _SUBTABLE_SIGS.get("orders") != ord_sig or not has_ord_dom:
+            _SUBTABLE_SIGS["orders"] = ord_sig
+            for r_id in dpg.get_item_children("pt_order_table", 1) or []:
+                dpg.delete_item(r_id)
+            for o in orders:
+                oid = o["order_id"]
+                code = o["code"]
+                is_buy = o["direction"] == "BUY"
+                st = o["status"]
+                st_lbl = {"PENDING": "已报待成交", "FILLED": "[√]已成交", "CANCELLED": "[×]已撤单"}.get(st, st)
+                st_col = GOLD if st == "PENDING" else (RED if st == "FILLED" else GRAY)
+                with dpg.table_row(parent="pt_order_table"):
+                    dpg.add_text(f"#{oid}")
+                    dpg.add_text(o["order_time"][5:])
+                    sel = dpg.add_selectable(
+                        label=code, span_columns=False, user_data=code,
                         callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
                     )
-                    dpg.add_button(
-                        label="加仓", width=42, height=22, user_data=(code, nm, p["last_price"], p["stop_loss"], p["take_profit"]),
-                        callback=lambda s, a, u: open_quick_order(u[0], "BUY", price=u[2], stop_loss=u[3], take_profit=u[4], name=u[1], reason="持仓加仓"),
-                    )
-                    dpg.add_button(
-                        label="卖出", width=42, height=22, user_data=(code, nm, p["last_price"]),
-                        callback=lambda s, a, u: open_quick_order(u[0], "SELL", price=u[2], name=u[1], reason="手动平仓"),
-                    )
+                    dpg.bind_item_theme(sel, "row_hover")
+                    dpg.add_text(o["name"][:10])
+                    with dpg.group(horizontal=True):
+                        ui_icons.add_icon("buy" if is_buy else "sell", size=16)
+                        dpg.add_text("买入" if is_buy else "卖出", color=RED if is_buy else GREEN)
+                    dpg.add_text("限价" if o["order_type"] == "LIMIT" else "市价")
+                    dpg.add_text(f"{o['order_price']:.2f}")
+                    dpg.add_text(f"{o['order_qty']:,}")
+                    dpg.add_text(f"{o['filled_price']:.2f}" if o["filled_price"] > 0 else "—")
+                    dpg.add_text(f"{o['fee']:.2f}" if o["fee"] > 0 else "—")
+                    dpg.add_text(st_lbl, color=st_col)
+                    dpg.add_text(o["reason"][:16], color=GRAY)
+                    if st == "PENDING":
+                        dpg.add_button(
+                            label="撤单", width=48, height=22, user_data=oid,
+                            callback=_on_cancel_order,
+                        )
+                    else:
+                        dpg.add_text("—", color=GRAY)
 
-    # 3) 渲染委托与挂单表
-    if dpg.does_item_exist("pt_order_table"):
-        for r_id in dpg.get_item_children("pt_order_table", 1) or []:
-            dpg.delete_item(r_id)
-        for o in orders:
-            oid = o["order_id"]
-            code = o["code"]
-            is_buy = o["direction"] == "BUY"
-            st = o["status"]
-            st_lbl = {"PENDING": "已报待成交", "FILLED": "[√]已成交", "CANCELLED": "[×]已撤单"}.get(st, st)
-            st_col = GOLD if st == "PENDING" else (RED if st == "FILLED" else GRAY)
-            with dpg.table_row(parent="pt_order_table"):
-                dpg.add_text(f"#{oid}")
-                dpg.add_text(o["order_time"][5:])
-                sel = dpg.add_selectable(
-                    label=code, span_columns=False, user_data=code,
-                    callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
-                )
-                dpg.bind_item_theme(sel, "row_hover")
-                dpg.add_text(o["name"][:10])
-                with dpg.group(horizontal=True):
-                    ui_icons.add_icon("buy" if is_buy else "sell", size=16)
-                    dpg.add_text("买入" if is_buy else "卖出", color=RED if is_buy else GREEN)
-                dpg.add_text("限价" if o["order_type"] == "LIMIT" else "市价")
-                dpg.add_text(f"{o['order_price']:.2f}")
-                dpg.add_text(f"{o['order_qty']:,}")
-                dpg.add_text(f"{o['filled_price']:.2f}" if o["filled_price"] > 0 else "—")
-                dpg.add_text(f"{o['fee']:.2f}" if o["fee"] > 0 else "—")
-                dpg.add_text(st_lbl, color=st_col)
-                dpg.add_text(o["reason"][:16], color=GRAY)
-                if st == "PENDING":
-                    dpg.add_button(
-                        label="撤单", width=48, height=22, user_data=oid,
-                        callback=_on_cancel_order,
-                    )
-                else:
-                    dpg.add_text("—", color=GRAY)
-
-    # 4) 渲染历史成交与交割流水表
+    # 4) 渲染历史成交与交割流水表（签名未变时 0ms 跳过重建）
     if dpg.does_item_exist("pt_trade_table"):
-        for r_id in dpg.get_item_children("pt_trade_table", 1) or []:
-            dpg.delete_item(r_id)
-        for t in trades:
-            code = t["code"]
-            is_buy = t["direction"] == "BUY"
-            rpnl = t["realized_pnl"]
-            with dpg.table_row(parent="pt_trade_table"):
-                dpg.add_text(f"#{t['trade_id']}")
-                dpg.add_text(t["trade_time"][5:])
-                sel = dpg.add_selectable(
-                    label=code, span_columns=False, user_data=code,
-                    callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
-                )
-                dpg.bind_item_theme(sel, "row_hover")
-                dpg.add_text(t["name"][:10])
-                with dpg.group(horizontal=True):
-                    ui_icons.add_icon("buy" if is_buy else "sell", size=16)
-                    dpg.add_text("买入 [B]" if is_buy else "卖出 [S]", color=RED if is_buy else GREEN)
-                dpg.add_text(f"{t['price']:.3f}" if t["asset_type"] == "etf" else f"{t['price']:.2f}")
-                dpg.add_text(f"{t['qty']:,}")
-                dpg.add_text(f"{t['amount']:,.2f}")
-                dpg.add_text(f"{t['fee']:.2f}")
-                if not is_buy:
-                    dpg.add_text(
-                        f"{rpnl:+,.2f} 元",
-                        color=RED if rpnl > 0 else (GREEN if rpnl < 0 else GRAY),
+        tr_sig = (len(trades), trades[0]["trade_id"] if trades else 0)
+        has_tr_dom = bool(dpg.get_item_children("pt_trade_table", 1)) or not trades
+        if _SUBTABLE_SIGS.get("trades") != tr_sig or not has_tr_dom:
+            _SUBTABLE_SIGS["trades"] = tr_sig
+            for r_id in dpg.get_item_children("pt_trade_table", 1) or []:
+                dpg.delete_item(r_id)
+            for t in trades:
+                code = t["code"]
+                is_buy = t["direction"] == "BUY"
+                rpnl = t["realized_pnl"]
+                with dpg.table_row(parent="pt_trade_table"):
+                    dpg.add_text(f"#{t['trade_id']}")
+                    dpg.add_text(t["trade_time"][5:])
+                    sel = dpg.add_selectable(
+                        label=code, span_columns=False, user_data=code,
+                        callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
                     )
-                else:
-                    dpg.add_text("建仓/加仓", color=GRAY)
-                btag_s = "[演练] " if t.get("book_tag") == "DRILL_REHEARSAL" else "[正式] "
-                dpg.add_text((btag_s + t["reason"])[:20], color=GOLD if t.get("book_tag") == "DRILL_REHEARSAL" else BLUE)
-                dpg.add_button(
-                    label="看K线买卖点", width=86, height=22, user_data=code,
-                    callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
-                )
+                    dpg.bind_item_theme(sel, "row_hover")
+                    dpg.add_text(t["name"][:10])
+                    with dpg.group(horizontal=True):
+                        ui_icons.add_icon("buy" if is_buy else "sell", size=16)
+                        dpg.add_text("买入 [B]" if is_buy else "卖出 [S]", color=RED if is_buy else GREEN)
+                    dpg.add_text(f"{t['price']:.3f}" if t["asset_type"] == "etf" else f"{t['price']:.2f}")
+                    dpg.add_text(f"{t['qty']:,}")
+                    dpg.add_text(f"{t['amount']:,.2f}")
+                    dpg.add_text(f"{t['fee']:.2f}")
+                    if not is_buy:
+                        dpg.add_text(
+                            f"{rpnl:+,.2f} 元",
+                            color=RED if rpnl > 0 else (GREEN if rpnl < 0 else GRAY),
+                        )
+                    else:
+                        dpg.add_text("建仓/加仓", color=GRAY)
+                    btag_s = "[演练] " if t.get("book_tag") == "DRILL_REHEARSAL" else "[正式] "
+                    dpg.add_text((btag_s + t["reason"])[:20], color=GOLD if t.get("book_tag") == "DRILL_REHEARSAL" else BLUE)
+                    dpg.add_button(
+                        label="看K线买卖点", width=86, height=22, user_data=code,
+                        callback=lambda s, a, u: _ON_PICK_CODE(u) if _ON_PICK_CODE else None,
+                    )
 
-    # 5) 渲染 AI 全天自动值守状态徽章与日志表
+    # 5) 渲染 AI 全天自动值守状态徽章与日志表（日志表签名未变时 0ms 跳过重建）
     try:
-        ap_st = ap.get_autopilot_status(log_limit=40)
+        if ap_st is None:
+            ap_st = ap.get_autopilot_status(log_limit=40)
         if dpg.does_item_exist("pt_ap_enable_cb"):
             dpg.set_value("pt_ap_enable_cb", bool(ap_st.get("enabled", False)))
         if dpg.does_item_exist("pt_ap_stage_badge"):
@@ -1085,22 +1357,29 @@ def refresh_ui():
                 f"[{hb_lbl}] 阶段: {ap_st['current_stage']} | {s1}->{s3}->{s4}->{s5} | 今日AI: {ap_st['ai_tokens_today']}T",
             )
         if dpg.does_item_exist("pt_ap_log_table"):
-            for r_id in dpg.get_item_children("pt_ap_log_table", 1) or []:
-                dpg.delete_item(r_id)
-            for lg in ap_st.get("logs") or []:
-                t_col = GREEN if lg["tone"] == "bull" else (GOLD if lg["tone"] == "warn" else BLUE)
-                with dpg.table_row(parent="pt_ap_log_table"):
-                    dpg.add_text(lg["log_time"][5:], color=GRAY)
-                    dpg.add_text(lg["stage"], color=t_col)
-                    dpg.add_text(f"{lg['ai_tokens']} T" if lg["ai_tokens"] > 0 else "0 (本地)", color=GOLD if lg["ai_tokens"] > 0 else GRAY)
-                    dpg.add_text(lg["summary"], color=(230, 235, 240))
+            ap_logs = ap_st.get("logs") or []
+            ap_sig = (len(ap_logs), ap_logs[0]["log_time"] if ap_logs else "", ap_logs[0]["summary"] if ap_logs else "")
+            has_ap_dom = bool(dpg.get_item_children("pt_ap_log_table", 1)) or not ap_logs
+            if _SUBTABLE_SIGS.get("ap_logs") != ap_sig or not has_ap_dom:
+                _SUBTABLE_SIGS["ap_logs"] = ap_sig
+                for r_id in dpg.get_item_children("pt_ap_log_table", 1) or []:
+                    dpg.delete_item(r_id)
+                for lg in ap_logs:
+                    t_col = GREEN if lg["tone"] == "bull" else (GOLD if lg["tone"] == "warn" else BLUE)
+                    with dpg.table_row(parent="pt_ap_log_table"):
+                        dpg.add_text(lg["log_time"][5:], color=GRAY)
+                        dpg.add_text(lg["stage"], color=t_col)
+                        dpg.add_text(f"{lg['ai_tokens']} T" if lg["ai_tokens"] > 0 else "0 (本地)", color=GOLD if lg["ai_tokens"] > 0 else GRAY)
+                        dpg.add_text(lg["summary"], color=(230, 235, 240))
     except Exception:
         pass
 
-    # 6) 渲染每日净值曲线表与前向 A/B 四组归因对照表
+    # 6) 渲染每日净值曲线表与前向 A/B 四组归因对照表（签名未变时 0ms 跳过重建）
     try:
-        nav_res = pb.get_nav_history_records(limit=60)
-        ab_res = pb.get_ab_attribution_report(horizon=10, refresh_live=False)
+        if nav_res is None:
+            nav_res = pb.get_nav_history_records(limit=60)
+        if ab_res is None:
+            ab_res = pb.get_ab_attribution_report(horizon=0, refresh_live=False)
         if dpg.does_item_exist("pt_ab_nav_summary_lbl"):
             ex_cmp = ab_res.get("exit_rule_comparison") or {}
             dpg.set_value(
@@ -1108,59 +1387,77 @@ def refresh_ui():
                 f"净值:{nav_res['latest_nav']:.4f}(超额HS300:{nav_res['excess_vs_hs300_pct']:+.2f}%) | "
                 f"同批信号3种退出对照: [1.5%推保本:{ex_cmp.get('be15_breakeven_avg_pct',0):+.2f}% vs 固定ATR屏障:{ex_cmp.get('tb_fixed_barrier_avg_pct',0):+.2f}% vs 结构回撤:{ex_cmp.get('ma5_structure_trail_avg_pct',0):+.2f}%]",
             )
+        nav_recs = nav_res.get("records") or []
+        nav_sig = (len(nav_recs), nav_recs[0]["date"] if nav_recs else "", round(float(nav_res.get("latest_nav") or 0.0), 4))
         if dpg.does_item_exist("pt_nav_hist_table"):
-            for r_id in dpg.get_item_children("pt_nav_hist_table", 1) or []:
-                dpg.delete_item(r_id)
-            for nr in nav_res.get("records") or []:
-                ex_v = nr["excess_vs_hs300_pct"]
-                ex_col = RED if ex_v > 0 else (GREEN if ex_v < 0 else GRAY)
-                with dpg.table_row(parent="pt_nav_hist_table"):
-                    dpg.add_text(nr["date"])
-                    dpg.add_text(f"{nr['total_asset']/1e4:.2f}万")
-                    dpg.add_text(f"{nr['cum_nav']:.4f}", color=GOLD)
-                    dpg.add_text(f"{nr['hs300_nav']:.4f}")
-                    dpg.add_text(f"{ex_v:+.2f}%", color=ex_col)
-                    dpg.add_text(f"股{nr['stock_mv']/1e4:.1f}/债{nr['bond_mv']/1e4:.1f}")
-                    dpg.add_text(nr["regime"][:10], color=BLUE)
-        if dpg.does_item_exist("pt_ab_group_table"):
-            for r_id in dpg.get_item_children("pt_ab_group_table", 1) or []:
-                dpg.delete_item(r_id)
-            for gs in ab_res.get("group_summary") or []:
-                ar = gs["avg_ret_pct"]
-                eg = gs["edge_vs_raw_pct"]
-                c_ar = RED if ar > 0 else (GREEN if ar < 0 else GRAY)
-                c_eg = RED if eg > 0 else (GREEN if eg < 0 else GRAY)
-                with dpg.table_row(parent="pt_ab_group_table"):
-                    dpg.add_text(gs["group_name"][:22], color=GOLD if gs["group_id"] == "E_FINAL_EXEC" else (220, 225, 235))
-                    dpg.add_text(str(gs["sample_count"]))
-                    dpg.add_text(f"{gs['win_rate_pct']:.1f}%")
-                    dpg.add_text(f"{ar:+.2f}%", color=c_ar)
-                    dpg.add_text(f"{eg:+.2f}%", color=c_eg)
-        if dpg.does_item_exist("pt_ab_detail_table"):
-            for r_id in dpg.get_item_children("pt_ab_detail_table", 1) or []:
-                dpg.delete_item(r_id)
-            for dt in (ab_res.get("details") or [])[:45]:
-                rv = dt["ret_pct"]
-                c_rv = RED if rv > 0 else (GREEN if rv < 0 else GRAY)
-                g_short = dt["group_id"].split("_")[0] + "组"
-                mfe_s = f"+{dt.get('mfe_pct',0):.1f}/{dt.get('mae_pct',0):.1f}"
-                with dpg.table_row(parent="pt_ab_detail_table"):
-                    dpg.add_text(dt["signal_date"][5:], color=GRAY)
-                    dpg.add_text(g_short, color=GOLD if g_short == "E组" else BLUE)
-                    dpg.add_text(dt["code"])
-                    dpg.add_text(dt["name"][:8])
-                    dpg.add_text(f"{dt['entry_ref_price']:.2f}")
-                    dpg.add_text(f"{dt['cur_price']:.2f}", color=c_rv)
-                    dpg.add_text(f"{rv:+.2f}%", color=c_rv)
-                    dpg.add_text(mfe_s, color=BLUE)
-                    dpg.add_text(dt["note"][:18], color=GRAY)
+            has_nav_dom = bool(dpg.get_item_children("pt_nav_hist_table", 1)) or not nav_recs
+            if _SUBTABLE_SIGS.get("nav_hist") != nav_sig or not has_nav_dom:
+                _SUBTABLE_SIGS["nav_hist"] = nav_sig
+                for r_id in dpg.get_item_children("pt_nav_hist_table", 1) or []:
+                    dpg.delete_item(r_id)
+                for nr in nav_recs:
+                    ex_v = nr["excess_vs_hs300_pct"]
+                    ex_col = RED if ex_v > 0 else (GREEN if ex_v < 0 else GRAY)
+                    with dpg.table_row(parent="pt_nav_hist_table"):
+                        dpg.add_text(nr["date"])
+                        dpg.add_text(f"{nr['total_asset']/1e4:.2f}万")
+                        dpg.add_text(f"{nr['cum_nav']:.4f}", color=GOLD)
+                        dpg.add_text(f"{nr['hs300_nav']:.4f}")
+                        dpg.add_text(f"{ex_v:+.2f}%", color=ex_col)
+                        dpg.add_text(f"股{nr['stock_mv']/1e4:.1f}/债{nr['bond_mv']/1e4:.1f}")
+                        dpg.add_text(nr["regime"][:10], color=BLUE)
+
+        ab_gs = ab_res.get("group_summary") or []
+        ab_dt = (ab_res.get("details") or [])[:45]
+        ab_sig = (
+            tuple((g["group_id"], g["sample_count"], round(float(g["avg_ret_pct"]), 2)) for g in ab_gs),
+            len(ab_dt),
+            round(float(ab_dt[0]["ret_pct"]), 2) if ab_dt else 0.0,
+        )
+        if dpg.does_item_exist("pt_ab_group_table") and dpg.does_item_exist("pt_ab_detail_table"):
+            has_ab_dom = bool(dpg.get_item_children("pt_ab_group_table", 1)) or not ab_gs
+            if _SUBTABLE_SIGS.get("ab_tables") != ab_sig or not has_ab_dom:
+                _SUBTABLE_SIGS["ab_tables"] = ab_sig
+                for r_id in dpg.get_item_children("pt_ab_group_table", 1) or []:
+                    dpg.delete_item(r_id)
+                for gs in ab_gs:
+                    ar = gs["avg_ret_pct"]
+                    eg = gs["edge_vs_raw_pct"]
+                    c_ar = RED if ar > 0 else (GREEN if ar < 0 else GRAY)
+                    c_eg = RED if eg > 0 else (GREEN if eg < 0 else GRAY)
+                    with dpg.table_row(parent="pt_ab_group_table"):
+                        dpg.add_text(gs["group_name"][:22], color=GOLD if gs["group_id"] == "E_FINAL_EXEC" else (220, 225, 235))
+                        dpg.add_text(str(gs["sample_count"]))
+                        dpg.add_text(f"{gs['win_rate_pct']:.1f}%")
+                        dpg.add_text(f"{ar:+.2f}%", color=c_ar)
+                        dpg.add_text(f"{eg:+.2f}%", color=c_eg)
+                for r_id in dpg.get_item_children("pt_ab_detail_table", 1) or []:
+                    dpg.delete_item(r_id)
+                for dt in ab_dt:
+                    rv = dt["ret_pct"]
+                    c_rv = RED if rv > 0 else (GREEN if rv < 0 else GRAY)
+                    g_short = dt["group_id"].split("_")[0] + "组"
+                    mfe_s = f"+{dt.get('mfe_pct',0):.1f}/{dt.get('mae_pct',0):.1f}"
+                    with dpg.table_row(parent="pt_ab_detail_table"):
+                        dpg.add_text(dt["signal_date"][5:], color=GRAY)
+                        dpg.add_text(g_short, color=GOLD if g_short == "E组" else BLUE)
+                        dpg.add_text(dt["code"])
+                        dpg.add_text(dt["name"][:8])
+                        dpg.add_text(f"{dt['entry_ref_price']:.2f}")
+                        dpg.add_text(f"{dt['cur_price']:.2f}", color=c_rv)
+                        dpg.add_text(f"{rv:+.2f}%", color=c_rv)
+                        dpg.add_text(mfe_s, color=BLUE)
+                        dpg.add_text(dt["note"][:18], color=GRAY)
     except Exception:
         pass
 
-    # 7) 渲染中信证券式『账户分析报告 (收益走势曲线 / 日历图 / 月历图 / 年历图)』
-    # 定时轮询时传 force_rebuild=False，仅按需静默更新数值，绝不销毁重建图表或重置用户的鼠标缩放/平移状态！
+    # 7) 渲染中信证券式『账户分析报告』（复用后台线程已算好的 ana_rep，主线程 0 查库！）
     try:
-        _render_account_analysis_panel(force_rebuild=False)
+        _render_account_analysis_panel(
+            force_rebuild=False,
+            preloaded_rep=ana_rep,
+            preloaded_params=ana_params,
+        )
     except Exception:
         pass
 
@@ -1213,14 +1510,18 @@ def _ensure_ana_plot_themes():
                 dpg.add_theme_color(dpg.mvPlotCol_Line, (255, 205, 95, 230), category=dpg.mvThemeCat_Plots)
 
 
-def _render_account_analysis_panel(force_rebuild: bool = True):
-    global _LAST_ANA_CANVAS_SIG
+def _render_account_analysis_panel(
+    force_rebuild: bool = True,
+    preloaded_rep: Optional[dict] = None,
+    preloaded_params: Optional[tuple] = None,
+):
+    global _LAST_ANA_CANVAS_SIG, _ANA_CUR_PARAMS
     if not dpg.does_item_exist("pt_ana_right_canvas"):
         return
     _ensure_ana_plot_themes()
 
     src_lbl = str(dpg.get_value("pt_ana_src_combo") or "")
-    source_mode = "strategy_10d" if "10日量化" in src_lbl else "paper_account"
+    source_mode = "strategy_60d" if "60日" in src_lbl else ("strategy_10d" if "10日量化" in src_lbl else "paper_account")
     view_mode = str(dpg.get_value("pt_ana_view_radio") or "曲线图")
     unit_lbl = str(dpg.get_value("pt_ana_unit_radio") or "金额(元)")
     use_pct = "收益率" in unit_lbl
@@ -1229,8 +1530,12 @@ def _render_account_analysis_panel(force_rebuild: bool = True):
     m_str = str(dpg.get_value("pt_ana_month_combo") or "11月").replace("月", "")
     yr = int(y_str) if y_str.isdigit() else 2026
     mo = int(m_str) if m_str.isdigit() else 11
+    _ANA_CUR_PARAMS = (source_mode, yr, mo)
 
-    rep = pb.get_account_analysis_report(source_mode=source_mode, year=yr, month=mo)
+    if preloaded_rep is not None and preloaded_params == (source_mode, yr, mo):
+        rep = preloaded_rep
+    else:
+        rep = pb.get_account_analysis_report(source_mode=source_mode, year=yr, month=mo)
     kpi = rep["kpi"]
 
     # 1) 更新左侧中信证券式 KPI 与分项收益看板 (移除无同行真实数据支撑的固定公式超越百分比，仅展示真实指数超额对比)
@@ -1508,7 +1813,8 @@ def _on_sync_nav_and_ab():
 
     def worker():
         nav_r = pb.record_daily_nav_snapshot()
-        ab_r = pb.record_and_evaluate_ab_groups(horizon=10)
+        cur_hz = int((ap.get_autopilot_status(log_limit=1) or {}).get("horizon") or 60)
+        ab_r = pb.record_and_evaluate_ab_groups(horizon=cur_hz)
 
         def _done():
             if dpg.does_item_exist("pt_ab_sync_btn"):
@@ -1546,14 +1852,14 @@ def _ensure_one_click_modal():
             )
             dpg.add_text(" 买入只数:")
             dpg.add_combo(
-                ["前 3 只", "前 5 只", "前 8 只", "前 10 只"],
-                default_value="前 5 只", width=82, tag="pt_oc_cnt_combo",
+                ["前 3 只", "前 5 只", "前 8 只", "前 10 只", "前 14 只"],
+                default_value="前 14 只", width=82, tag="pt_oc_cnt_combo",
                 callback=lambda s, a: _refresh_one_click_plan(),
             )
             dpg.add_text(" 单只仓位:")
             dpg.add_combo(
-                ["每只 10% 仓位", "每只 15% 仓位", "每只 20% 仓位"],
-                default_value="每只 10% 仓位", width=112, tag="pt_oc_pct_combo",
+                ["每只 2.2% 仓位(V4)", "每只 3.5% 仓位", "每只 10% 仓位", "每只 15% 仓位", "每只 20% 仓位"],
+                default_value="每只 2.2% 仓位(V4)", width=132, tag="pt_oc_pct_combo",
                 callback=lambda s, a: _refresh_one_click_plan(),
             )
             dpg.add_checkbox(
@@ -1622,11 +1928,11 @@ def _refresh_one_click_plan():
     src_raw = dpg.get_value("pt_oc_source_combo") if dpg.does_item_exist("pt_oc_source_combo") else "自动"
     src_mode = "ai" if "AI智能" in src_raw else ("picks" if "共振池" in src_raw and "自动" not in src_raw else "auto")
 
-    cnt_raw = dpg.get_value("pt_oc_cnt_combo") if dpg.does_item_exist("pt_oc_cnt_combo") else "前 5 只"
-    max_cnt = 3 if "3" in cnt_raw else (8 if "8" in cnt_raw else (10 if "10" in cnt_raw else 5))
+    cnt_raw = dpg.get_value("pt_oc_cnt_combo") if dpg.does_item_exist("pt_oc_cnt_combo") else "前 14 只"
+    max_cnt = 14 if "14" in cnt_raw else (10 if "10" in cnt_raw else (8 if "8" in cnt_raw else (3 if "3" in cnt_raw else 5)))
 
-    pct_raw = dpg.get_value("pt_oc_pct_combo") if dpg.does_item_exist("pt_oc_pct_combo") else "每只 10% 仓位"
-    per_pct = 15.0 if "15" in pct_raw else (20.0 if "20" in pct_raw else 10.0)
+    pct_raw = dpg.get_value("pt_oc_pct_combo") if dpg.does_item_exist("pt_oc_pct_combo") else "每只 2.2% 仓位(V4)"
+    per_pct = 2.2 if "2.2" in pct_raw else (3.5 if "3.5" in pct_raw else (15.0 if "15" in pct_raw else (20.0 if "20" in pct_raw else 10.0)))
 
     strict_gate = bool(dpg.get_value("pt_oc_strict_gate")) if dpg.does_item_exist("pt_oc_strict_gate") else False
 

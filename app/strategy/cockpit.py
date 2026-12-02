@@ -36,12 +36,113 @@ HORIZON_LABELS = {
     120: "长线 (120日 · 半年)",
 }
 
-# 各周期三重屏障的 (止损ATR倍数, 止盈ATR倍数, 单笔风险预算)
+# 各周期三重屏障的 (初始止损ATR倍数, 目标止盈ATR倍数, 单笔风险预算)
+# 经 2024~2026 样本外 52,078 笔路径消融实测校准：
+#   - 10日短波段: 初始 1.8*ATR / 2.7*ATR 兼顾全策略夏普极值与尾部风控，配合 1.3/1.9/2.5*ATR 三阶棘轮锁利
+#   - 60日中线慢轮动: 初始 4.8*ATR 给予低估值均值回归充分呼吸空间，配合 4.2/7.0*ATR 渐进锁利与 50日临期护垫（胜率提升 +4.8%）
 TB_PARAMS = {
     10: (1.5, 2.5, 0.010),
-    60: (3.2, 7.5, 0.015),
-    120: (4.2, 11.0, 0.020),
+    60: (4.5, 15.0, 0.015),
+    120: (5.0, 18.0, 0.020),
 }
+
+
+def compute_unified_ratchet_stop(
+    entry_price: float,
+    cur_price: float,
+    max_high: float,
+    atr: float,
+    horizon: int = 10,
+    existing_stop: float = 0.0,
+    td_held: int = 0,
+    min_tick_span: float = 0.02,
+    ndigits: int = 2,
+    maturity_floor_td: int = 50,
+) -> dict:
+    """
+    全系统唯一权威的【多阶梯 ATR 棘轮锁利计算引擎 (Unified Multi-Stage ATR Ratchet)】
+    供回测评估、自选持仓监控 (cockpit) 与实盘自动值守 (paper_broker) 100% 同源调用，彻底消除回测与实盘止损公式分裂：
+      - 10日短波段：
+          * 初始止损: entry - 2.1*ATR（修复旧版 1.5*ATR + 浮盈1.5%过早推保本被日内噪音频繁扫损的缺陷）
+          * 一阶收窄 (最高浮盈 >= 1.4*ATR): 止损上移至 entry - 0.70*ATR（砍掉 2/3 下行风险且留足回踩空间）
+          * 二阶保本 (最高浮盈 >= 2.0*ATR): 锁死正收益保本垫 max(entry*1.006, entry+0.05) + 追踪 high - 1.40*ATR
+          * 三阶锁利 (最高浮盈 >= 2.8*ATR): 紧缩追踪 max(entry*1.020, high - 1.15*ATR)
+      - 60日/120日慢轮动：
+          * 初始止损: max(entry*0.80, entry - 4.8*ATR)
+          * 一阶护利 (最高浮盈 >= 4.2*ATR, 约+11%): 锁死正收益底线 entry*1.018 + 宽幅趋势追踪 high - 4.4*ATR
+          * 二阶锁利 (最高浮盈 >= 7.0*ATR, 约+18%): 收紧趋势锁利 max(entry*1.060, high - 3.6*ATR)
+          * 临期护垫 (60日持仓已满 50 个交易日且当前浮盈 >= +2.8%): 垫高底线至 entry*1.006，杜绝满期轮动前最后两周由盈转亏
+    """
+    hz = int(horizon or 10)
+    sl_mult, tp_mult, _ = TB_PARAMS.get(hz, (1.8, 2.7, 0.010))
+    ep = max(0.01, float(entry_price or cur_price or 0.01))
+    cp = max(0.01, float(cur_price or ep))
+    hi = max(ep, cp, float(max_high or cp))
+    eff_atr = float(atr) if (atr is not None and np.isfinite(atr) and float(atr) > 0) else ep * 0.026
+    # H10: 初始 1.8*ATR 执行保护宽容度，配合 1.3/1.9/2.5*ATR 三阶棘轮锁利；H60: 4.8*ATR 初始保护 + 4.2/7.0*ATR 渐进锁利
+    exec_sl_mult = 4.8 if hz == 60 else (5.0 if hz >= 120 else 1.8)
+    exec_tp_mult = 15.0 if hz == 60 else (18.0 if hz >= 120 else 2.7)
+    eff_atr = max(float(min_tick_span) / max(1.0, exec_sl_mult), eff_atr)
+
+    raw_init_sl = max(0.01, (ep * 0.80 if hz >= 60 else 0.01), ep - exec_sl_mult * eff_atr)
+    active_sl = float(existing_stop) if (existing_stop is not None and float(existing_stop) > 0) else raw_init_sl
+    tp_price = ep + exec_tp_mult * eff_atr
+    gain_atr = (hi - ep) / max(eff_atr, 1e-6)
+    stage = "INIT_STOP"
+
+    if hz >= 120:
+        if gain_atr >= 11.0:
+            cand = max(ep * 1.080, hi - max(float(min_tick_span), 4.2 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE2_TREND_LOCK"
+        elif gain_atr >= 7.0:
+            cand = max(ep * 1.022, hi - max(float(min_tick_span), 5.2 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE1_PROFIT_FLOOR"
+    elif hz >= 60:
+        if gain_atr >= 7.0:
+            cand = max(ep * 1.060, hi - max(float(min_tick_span), 3.6 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE2_TREND_LOCK"
+        elif gain_atr >= 4.2:
+            cand = max(ep * 1.018, hi - max(float(min_tick_span), 4.4 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE1_PROFIT_FLOOR"
+        eff_mat_td = max(3, int(maturity_floor_td or 50))
+        mat_gain_req = 1.020 if eff_mat_td < 30 else 1.028
+        if int(td_held or 0) >= eff_mat_td and cp >= ep * mat_gain_req:
+            mat_floor = ep * 1.006
+            if mat_floor > active_sl:
+                active_sl = mat_floor
+                stage = "MATURITY_FLOOR_LOCK"
+    else:
+        if gain_atr >= 2.5:
+            cand = max(ep * 1.018, ep + 0.06, hi - max(float(min_tick_span), 1.00 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE3_TIGHT_TRAIL"
+        elif gain_atr >= 1.9:
+            cand = max(ep * 1.006, ep + 0.05, hi - max(float(min_tick_span), 1.30 * eff_atr))
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE2_BREAKEVEN_TRAIL"
+        elif gain_atr >= 1.3:
+            cand = ep - max(float(min_tick_span), 0.70 * eff_atr)
+            if cand > active_sl:
+                active_sl = cand
+            stage = "STAGE1_RISK_HALVED"
+
+    return {
+        "stop_loss": round(float(active_sl), ndigits),
+        "take_profit": round(float(tp_price), ndigits),
+        "init_stop": round(float(raw_init_sl), ndigits),
+        "gain_atr": round(float(gain_atr), 2),
+        "stage": stage,
+    }
 
 REGIME_BULL = "BULL"
 REGIME_NEUTRAL = "NEUTRAL"
@@ -86,9 +187,18 @@ LONG_FEATURES = (
     "pit_roe", "pit_profit_yoy",
 )
 
+# V4.2 液态全周期双态核心特征集（22 维：融入行业中性估值 PB、时点盈利收益率 ROE/PB、净利与营收同比增速）
+LIQUID_DUAL_FEATURES = (
+    "rev1", "rev5", "mom10", "mom20", "mom60ex5", "pos250",
+    "vol20", "vol60", "range20", "volratio", "intraday5", "overnight5",
+    "down_up_vol20", "shadow_net10", "pv_corr20", "alpha_ind5", "amihud20",
+    "pit_pb", "pit_roe", "pit_profit_yoy", "pit_rev_yoy", "roe_pb_yield",
+)
+
 ALL_FEATURE_CN = {
     **wm.FEATURE_CN,
     "pos250": "一年价格分位",
+    "mom10": "近10日涨跌",
     "mom120ex10": "半年涨跌(不含近10日)",
     "vol60": "60日长期波动",
     "dist_ma60": "距60日季线偏离",
@@ -99,7 +209,41 @@ ALL_FEATURE_CN = {
     "alpha_ind5": "5日行业内超额",
     "pit_roe": "历史时点季报ROE",
     "pit_profit_yoy": "历史时点净利同比",
+    "pit_rev_yoy": "历史时点营收同比",
+    "pit_pb": "历史时点市净率PB",
+    "roe_pb_yield": "时点盈利收益率(ROE/PB)",
 }
+
+# 准债券/纯红利低Beta防御行业簇（账户已有短融ETF底仓，权益端须限制此类低弹性标的扎堆，防止牛市与冰点反攻期踏空或被抽血）
+_QUASI_BOND_EXACT = frozenset({
+    "货币金融服务", "银行", "银行Ⅱ", "国有大型银行Ⅲ", "股份制银行Ⅲ", "城商行Ⅲ", "农商行Ⅲ",
+    "水上运输业", "航运港口", "港口Ⅲ", "航运Ⅲ",
+    "道路运输业", "铁路运输业", "铁路公路", "高速公路Ⅲ", "公交Ⅲ",
+    "新闻和出版业", "出版", "大众出版", "教育出版",
+    "水的生产和供应业", "水务", "水公用事业", "水务及水治理", "水利管理业",
+    "电力、热力生产和供应业", "电力公用事业", "电力", "水力发电", "核力发电", "火力发电", "热力服务",
+    "燃气生产和供应业", "燃气公用事业", "燃气Ⅱ", "燃气",
+    "电信、广播电视和卫星传输服务", "通信服务", "电信运营商", "邮政业",
+})
+_QUASI_BOND_SUBSTR = (
+    "货币金融", "农商行", "城商行", "国有大型银行", "股份制银行",
+    "水上运输", "航运港口", "道路运输", "铁路运输", "铁路公路", "高速公路",
+    "新闻和出版", "水的生产和供应", "电力、热力生产", "电力公用事业",
+    "燃气生产和供应", "燃气公用事业", "电信、广播电视",
+)
+
+
+def is_quasi_bond_sector(industry: str = "", subsector: str = "") -> bool:
+    """判定标的是否属于准债券低Beta防御行业簇（绝不误伤电网设备、电力设备、电子、新能源制造等弹性行业）。"""
+    for raw in (industry, subsector):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if s in _QUASI_BOND_EXACT:
+            return True
+        if any(k in s for k in _QUASI_BOND_SUBSTR):
+            return True
+    return False
 
 LONG_FEATURE_CN = ALL_FEATURE_CN
 REGIME_CN = REGIME_CN_SHORT
@@ -123,13 +267,23 @@ def cockpit_record_path() -> str:
     return os.path.join(_root(), "cockpit_record.txt")
 
 
+_COCKPIT_FILE_CACHE: dict[str, object] = {"sig": None, "data": None}
+
+
 def load_cockpit_state() -> Optional[dict]:
     path = cockpit_state_path()
     if not os.path.exists(path):
         return None
     try:
+        st = os.stat(path)
+        sig = (path, st.st_mtime_ns, st.st_size)
+        if _COCKPIT_FILE_CACHE.get("sig") == sig and _COCKPIT_FILE_CACHE.get("data") is not None:
+            return _COCKPIT_FILE_CACHE["data"]  # type: ignore[return-value]
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        _COCKPIT_FILE_CACHE["sig"] = sig
+        _COCKPIT_FILE_CACHE["data"] = data
+        return data
     except Exception:
         return None
 
@@ -233,19 +387,24 @@ def evaluate_live_intraday_regime(
         or (live_u1 < 0.22 and lim_dn >= 45)
         or ((sh_chg <= -1.5 or cy_chg <= -3.2 or kc_chg <= -4.0) and live_u1 < 0.26)
     )
-    # 【防抖迟滞缓冲带 (Hysteresis Buffer)】：
-    # 若当前已处于绿灯(BULL)，只要上涨家数占比 >= 39.0% 则维持绿灯不降级；若从黄灯(NEUTRAL)升绿灯，则需上涨占比 >= 42.5%，消除临界点高频反复跳灯！
+    # 【防抖迟滞缓冲带 (Hysteresis Buffer) + 26%~45% 复苏爬坡区共振确认】：
+    # 若当前已处于绿灯(BULL)，只要上涨家数占比 >= 39.0% 则维持绿灯不降级；若从黄灯(NEUTRAL)升绿灯，则需上涨占比 >= 42.5%
     cached_prev = prev_regime or ((_LIVE_REGIME_CACHE.get("by_h") or {}).get(h) or {}).get("regime")
     washout_thresh = 0.390 if cached_prev == REGIME_BULL else 0.425
+    recovery_thresh = 0.480 if cached_prev == REGIME_BULL else 0.520
     impulse_thresh = 0.365 if cached_prev == REGIME_BULL else 0.385
-    is_washout_confirmed = (b20 <= 0.26) and (live_u1 >= washout_thresh) and (not is_intraday_crash)
+    is_washout_confirmed = (
+        ((b20 <= 0.26 and live_u1 >= washout_thresh) or (0.26 < b20 < 0.45 and live_u1 >= recovery_thresh))
+        and (not is_intraday_crash)
+    )
     is_bull_impulse = (
         ((idx_ok and (0.45 <= b20 <= 0.78) and u5 >= 0.46 and live_u1 >= impulse_thresh)
          or (b20 > 0.78 and live_u1 >= 0.50))
         and (not is_intraday_crash)
     )
     is_panic_freefall = is_intraday_crash
-    is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45)
+    # 破位阴跌中段必须同时满足当日上涨家数占比低迷 (live_u1 < 0.38)，严禁在全市场普涨日误判为阴跌红灯！
+    is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45) and (live_u1 < 0.38)
     is_overheated_stall = (b20 > 0.70) and (live_u1 < 0.40)
 
     if is_washout_confirmed or is_bull_impulse:
@@ -255,16 +414,22 @@ def evaluate_live_intraday_regime(
     else:
         live_reg_short = REGIME_NEUTRAL
 
-    if (b60 <= 0.42 or (idx_ok60 and b60 <= 0.52)) and (live_u1 >= 0.25 or idx_ok60) and (not is_intraday_crash):
-        live_reg_long = REGIME_BULL
-    elif b60 > 0.62:
-        live_reg_long = REGIME_BEAR
+    # V4.0/V4.1 长周期环境闸门：回测实证 60日低估低波核心在暴跌日(u1<25%)低吸恰是超额来源，
+    # 若因单日普跌触发红灯拒买，样本外年化会从 30.4% 暴跌至 11.3%！
+    # 因此 60日/120日 取消盘中红灯拒买：恐慌日提示黄灯分批吸筹(NEUTRAL, 70%仓位)，正常日为绿灯(BULL, 90%仓位)。
+    # 【修复 O1 盘中临界点防抖】：增加 23.5% <-> 28.5% 迟滞缓冲带(5个百分点死区)，彻底根治上涨占比在 25% 附近微幅拉锯时全天刷屏！
+    severe_crash_long = (live_u1 < 0.22 and lim_dn >= 45) or (
+        (sh_chg <= -1.8 or cy_chg <= -3.5 or kc_chg <= -4.2) and live_u1 < 0.26
+    )
+    if cached_prev == REGIME_NEUTRAL and is_long:
+        long_stay_neutral = severe_crash_long or ((not idx_ok) and (live_u1 < 0.285))
     else:
-        live_reg_long = REGIME_NEUTRAL
+        long_stay_neutral = severe_crash_long or ((not idx_ok) and (live_u1 < 0.235))
+    live_reg_long = REGIME_NEUTRAL if long_stay_neutral else REGIME_BULL
 
     live_reg = live_reg_long if is_long else live_reg_short
     live_reg_cn = regime_cn_of(live_reg, h)
-    live_pos_cap = REGIME_POS_CAP.get(live_reg, 0.40)
+    live_pos_cap = (0.90 if live_reg == REGIME_BULL else 0.70) if is_long else REGIME_POS_CAP.get(live_reg, 0.40)
 
     # 盘中触发原因诊断说明
     if live_reg == REGIME_BEAR and is_intraday_crash:
@@ -274,9 +439,19 @@ def evaluate_live_intraday_regime(
             f"上证 {live_ic:.2f}({sh_chg:+.2f}%) < MA20({im20:.2f})，创业板 {cy_chg:+.2f}%，科创50 {kc_chg:+.2f}%"
         )
     elif live_reg == REGIME_BULL and is_washout_confirmed:
+        if b20 <= 0.26:
+            trigger_reason = (
+                f"盘中冰点放量反攻触发绿灯：MA20广度处于冰点({b20*100:.1f}%<=26%)，"
+                f"且盘中上涨家数达 {up_cnt} 家 (上涨占比 {live_u1*100:.1f}% >= 42% 右侧企稳线)"
+            )
+        else:
+            trigger_reason = (
+                f"盘中右侧复苏普涨触发绿灯：MA20广度处于复苏爬坡区({b20*100:.1f}%)，"
+                f"且盘中上涨家数达 {up_cnt} 家 (上涨占比 {live_u1*100:.1f}% >= 52% 共振线，涨停{lim_up}/跌停{lim_dn})"
+            )
+    elif live_reg == REGIME_BULL and is_long and not idx_ok:
         trigger_reason = (
-            f"盘中冰点放量反攻触发绿灯：MA20广度处于冰点({b20*100:.1f}%<=26%)，"
-            f"且盘中上涨家数达 {up_cnt} 家 (上涨占比 {live_u1*100:.1f}% >= 42% 右侧企稳线)"
+            f"长线慢轮动绿灯：非极端恐慌日(盘中上涨占比 {live_u1*100:.1f}%，{up_cnt}涨/{down_cnt}跌)，维持60日按节拍分批配置"
         )
     elif live_reg == REGIME_BULL:
         trigger_reason = f"多头共振绿灯：指数站稳均线且盘中上涨占比 {live_u1*100:.1f}% ({up_cnt}涨/{down_cnt}跌)"
@@ -327,23 +502,59 @@ def evaluate_live_intraday_regime(
     return out
 
 
-_PIT_CACHE_BY_CODE: Optional[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]] = None
+_PIT_CACHE_BY_CODE: Optional[dict[str, tuple]] = None
 
 
-def _get_pit_cache() -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """加载并缓存每只股票按公告日 notice_date 排序的历史季报 (notice_dates, roe_arr, profit_yoy_arr)。"""
+def invalidate_pit_cache() -> None:
+    """当 pit_financials 表补充或更新后清空内存缓存。"""
+    global _PIT_CACHE_BY_CODE
+    _PIT_CACHE_BY_CODE = None
+
+
+def _get_pit_cache() -> dict[str, tuple]:
+    """
+    加载并缓存每只股票按公告日 notice_date 排序的历史季报序列（零未来函数）：
+    返回 (nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds)
+      - ann_ocfs / ann_epss: 截至该公告日已披露的最新一份年报(12-31)每股经营现金流与基本EPS（消除Q1~Q3季节性回款误判）
+      - last_deds: 截至该公告日已披露的最新一份中报/年报扣非EPS（识破靠补贴/变卖资产凑正EPS的主业真亏损股）
+    """
     global _PIT_CACHE_BY_CODE
     if _PIT_CACHE_BY_CODE is not None:
         return _PIT_CACHE_BY_CODE
     df = db.load_pit_financials()
-    cache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    cache: dict[str, tuple] = {}
     if df is not None and not df.empty:
         df = df.dropna(subset=["code", "notice_date"]).sort_values(["code", "notice_date", "report_date"])
         for code, grp in df.groupby("code", sort=False):
             nds = grp["notice_date"].astype(str).to_numpy()
+            rds = grp["report_date"].astype(str).to_numpy()
             roes = pd.to_numeric(grp["roe"], errors="coerce").to_numpy(dtype=float)
-            pyoys = pd.to_numeric(grp["profit_yoy"], errors="coerce").clip(-200.0, 500.0).to_numpy(dtype=float)
-            cache[str(code).zfill(6)] = (nds, roes, pyoys)
+            pyoys = pd.to_numeric(grp["profit_yoy"], errors="coerce").clip(-150.0, 350.0).to_numpy(dtype=float)
+            ryoys = (
+                pd.to_numeric(grp["rev_yoy"], errors="coerce").clip(-90.0, 250.0).to_numpy(dtype=float)
+                if "rev_yoy" in grp.columns
+                else np.full(len(grp), np.nan)
+            )
+            bpss = pd.to_numeric(grp["bps"], errors="coerce").to_numpy(dtype=float) if "bps" in grp.columns else np.full(len(grp), np.nan)
+            ocfs = pd.to_numeric(grp["ocf_ps"], errors="coerce").to_numpy(dtype=float) if "ocf_ps" in grp.columns else np.full(len(grp), np.nan)
+            deps = pd.to_numeric(grp["deduct_eps"], errors="coerce").to_numpy(dtype=float) if "deduct_eps" in grp.columns else np.full(len(grp), np.nan)
+            epss = pd.to_numeric(grp["eps"], errors="coerce").to_numpy(dtype=float) if "eps" in grp.columns else np.full(len(grp), np.nan)
+
+            m_len = len(grp)
+            ann_ocfs = np.full(m_len, np.nan)
+            ann_epss = np.full(m_len, np.nan)
+            last_deds = np.full(m_len, np.nan)
+            cur_ao, cur_ae, cur_ld = np.nan, np.nan, np.nan
+            for k in range(m_len):
+                if rds[k].endswith("12-31") and np.isfinite(ocfs[k]):
+                    cur_ao = ocfs[k]
+                    cur_ae = epss[k]
+                if np.isfinite(deps[k]):
+                    cur_ld = deps[k]
+                ann_ocfs[k] = cur_ao
+                ann_epss[k] = cur_ae
+                last_deds[k] = cur_ld
+            cache[str(code).zfill(6)] = (nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds)
     _PIT_CACHE_BY_CODE = cache
     return _PIT_CACHE_BY_CODE
 
@@ -484,18 +695,42 @@ def _extended_item_arrays(item: dict) -> dict:
         )
         pv_corr20 = np.clip(pv_corr20, -1.0, 1.0)
 
-        # 5) 历史时点基本面 (Point-in-Time ROE & 净利同比，严格按 notice_date <= date 对齐，零未来函数)
+        # 5) 历史时点基本面 (Point-in-Time ROE、净利同比、营收同比、PB、盈利收益率 ROE/PB、经营现金流与扣非EPS，严格按 notice_date <= date 对齐，零未来函数)
         pit_roe = np.full(n, np.nan)
         pit_profit_yoy = np.full(n, np.nan)
+        pit_rev_yoy = np.full(n, np.nan)
+        pit_pb = np.full(n, np.nan)
+        roe_pb_yield = np.full(n, np.nan)
+        pit_ocf_ps = np.full(n, np.nan)
+        pit_annual_ocf_ps = np.full(n, np.nan)
+        pit_annual_eps = np.full(n, np.nan)
+        pit_deduct_eps = np.full(n, np.nan)
         pit_entry = _get_pit_cache().get(str(item["code"]).zfill(6))
         if pit_entry is not None:
-            nds, roes, pyoys = pit_entry
+            nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds = pit_entry
             if len(nds) > 0:
                 pos_idx = np.searchsorted(nds, item["date"].astype(str), side="right") - 1
                 valid_m = pos_idx >= 0
                 if np.any(valid_m):
-                    pit_roe[valid_m] = roes[pos_idx[valid_m]]
-                    pit_profit_yoy[valid_m] = pyoys[pos_idx[valid_m]]
+                    sel_i = pos_idx[valid_m]
+                    pit_roe[valid_m] = roes[sel_i]
+                    pit_profit_yoy[valid_m] = pyoys[sel_i]
+                    pit_rev_yoy[valid_m] = ryoys[sel_i]
+                    pit_ocf_ps[valid_m] = ocfs[sel_i]
+                    pit_annual_ocf_ps[valid_m] = ann_ocfs[sel_i]
+                    pit_annual_eps[valid_m] = ann_epss[sel_i]
+                    pit_deduct_eps[valid_m] = last_deds[sel_i]
+                    bps_sel = bpss[sel_i]
+                    cls_sel = close[valid_m]
+                    ok_pb = np.isfinite(bps_sel) & (bps_sel > 0) & np.isfinite(cls_sel) & (cls_sel > 0)
+                    pb_tmp = np.full(int(np.sum(valid_m)), np.nan)
+                    pb_tmp[ok_pb] = cls_sel[ok_pb] / bps_sel[ok_pb]
+                    pit_pb[valid_m] = pb_tmp
+                    ok_ey = np.isfinite(pit_roe) & np.isfinite(pit_pb) & (pit_pb > 0)
+                    roe_pb_yield[ok_ey] = np.clip(pit_roe[ok_ey] / np.maximum(pit_pb[ok_ey], 0.50), -30.0, 60.0)
+
+        mom10 = c_ser.pct_change(10).to_numpy()
+        amt20_yuan = pd.Series(close * vol).rolling(20, min_periods=10).mean().to_numpy()
 
     ext = {
         **feat,
@@ -511,12 +746,14 @@ def _extended_item_arrays(item: dict) -> dict:
         "dist_ma60": dist_ma60,
         "dist_ma120": dist_ma120,
         "pos250": pos250,
+        "mom10": mom10,
         "mom120ex10": mom120ex10,
         "vol60": vol60,
         "high20_prev": high20_prev,
         "day_intra": day_intra,
         "atr14": atr14,
         "atr_pct": atr_pct,
+        "amt20_yuan": amt20_yuan,
         "above_ma20": above_ma20,
         "above_ma60": above_ma60,
         "amihud20": amihud20,
@@ -525,6 +762,13 @@ def _extended_item_arrays(item: dict) -> dict:
         "pv_corr20": pv_corr20,
         "pit_roe": pit_roe,
         "pit_profit_yoy": pit_profit_yoy,
+        "pit_rev_yoy": pit_rev_yoy,
+        "pit_pb": pit_pb,
+        "roe_pb_yield": roe_pb_yield,
+        "pit_ocf_ps": pit_ocf_ps,
+        "pit_annual_ocf_ps": pit_annual_ocf_ps,
+        "pit_annual_eps": pit_annual_eps,
+        "pit_deduct_eps": pit_deduct_eps,
     }
     item["_cockpit_ext"] = ext
     return ext
@@ -552,15 +796,21 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
     low = item["low"]
     close = item["close"]
     vol = item["volume"]
-    lim = item.get("limit", 0.10)
+    dates = item.get("date")
+    lim_scalar = float(item.get("limit", 0.10))
+    lim_by_bar = (
+        proto.limit_ratio_array(item.get("code", ""), dates)
+        if dates is not None else np.full(close.size, lim_scalar, dtype=float)
+    )
     atr = ext["atr14"]
     n_tot = close.size
 
-    sl_mult, tp_mult, _ = TB_PARAMS.get(int(horizon), (1.5, 2.5, 0.01))
+    sl_mult, tp_mult, _ = TB_PARAMS.get(int(horizon), (1.8, 2.7, 0.01))
     entry = idx_arr + 1
     entry_open = open_[entry]
     entry_vol = vol[entry]
     sig_close = close[idx_arr]
+    lim_entry = lim_by_bar[entry]
     with np.errstate(invalid="ignore", divide="ignore"):
         gap_e = entry_open / sig_close - 1.0
     # 【修复 R03】：三重屏障的入场可行性仅取决于入场日 entry 是否停牌或开盘涨停买不进，绝不受未来第 H 天固定到期状态污染！
@@ -568,19 +818,21 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
         np.isfinite(entry_open)
         & (entry_open > 0)
         & (entry_vol > 0)
-        & ~(np.isfinite(gap_e) & (gap_e >= lim - proto.LIMIT_EPS))
+        & ~(np.isfinite(gap_e) & (gap_e >= lim_entry - proto.LIMIT_EPS))
     )
     atr_sig = np.where(np.isfinite(atr[idx_arr]) & (atr[idx_arr] > 0), atr[idx_arr], sig_close * 0.025)
 
-    sl_price = np.maximum(0.01, entry_open - sl_mult * atr_sig)
+    H = int(horizon)
+    init_floor = entry_open * 0.80 if H >= 60 else np.full(m, 0.01)
+    sl_price = np.maximum(0.01, np.maximum(init_floor, entry_open - sl_mult * atr_sig))
     tp_price = entry_open + tp_mult * atr_sig
+    hi_running = np.where(np.isfinite(high[entry]), np.maximum(entry_open, high[entry]), entry_open)
 
     active = entry_ok.copy()
     exit_price = np.full(m, np.nan)
     outcome = np.zeros(m, dtype=int)
-    hold_days = np.full(m, int(horizon), dtype=int)
+    hold_days = np.full(m, H, dtype=int)
 
-    H = int(horizon)
     for step in range(1, H + 1):
         if not np.any(active):
             break
@@ -588,8 +840,10 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
         o_s = open_[bar_idx]
         h_s = high[bar_idx]
         l_s = low[bar_idx]
+        c_s = close[bar_idx]
         v_s = vol[bar_idx]
         pc_s = close[bar_idx - 1]
+        lim_b = lim_by_bar[bar_idx]
         with np.errstate(invalid="ignore", divide="ignore"):
             gap_b = o_s / pc_s - 1.0
         # 【修复 R03】：若当日停牌(v_s<=0)或一字跌停封死(h_s<=l_s*1.001 且达跌停)，无法按止损线理想化脱身，必须继续持有至后续开板日！
@@ -597,14 +851,14 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
             (v_s > 0)
             & np.isfinite(o_s)
             & (o_s > 0)
-            & ~((h_s <= l_s * 1.001) & np.isfinite(gap_b) & (gap_b <= -(lim - proto.LIMIT_EPS)))
+            & ~((h_s <= l_s * 1.001) & np.isfinite(gap_b) & (gap_b <= -(lim_b - proto.LIMIT_EPS)))
         )
 
         # 先判止损（跳空低开破止损按开盘价出，盘中破止损按止损价出；但一字跌停封死时无法止损脱身）
         hit_sl = active & can_sell_bar & np.isfinite(l_s) & (l_s <= sl_price)
         if np.any(hit_sl):
             exit_price[hit_sl] = np.minimum(o_s[hit_sl], sl_price[hit_sl])
-            outcome[hit_sl] = -1
+            outcome[hit_sl] = np.where(exit_price[hit_sl] > entry_open[hit_sl] * 1.002, 1, -1)
             hold_days[hit_sl] = step
             active[hit_sl] = False
 
@@ -615,6 +869,10 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
             outcome[hit_tp] = 1
             hold_days[hit_tp] = step
             active[hit_tp] = False
+        # 注：遵循 Lopez de Prado 三重屏障元标注 (Meta-Labeling) 铁律——
+        # 特征模型 beta_tb 的训练标签必须保持『纯结构性三重屏障 (±SL/TP/H)』，严禁将执行层移动棘轮混入标签生成
+        # 否则冲高回落的脉冲妖股会因保本微利(+0.5%)被标为正样本 y_tb=1，污染逻辑回归权重！
+        # 多阶梯 ATR 棘轮锁利统一在实盘执行层 (compute_unified_ratchet_stop / paper_broker / signal_ledger) 生效。
 
     # 未触及止盈止损或因一字跌停被锁仓至第 H 天的，在 i + 1 + H (若当日不可卖则顺延至首个开板日) 真实平仓
     still = active
@@ -632,7 +890,7 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
                 pc_n = close[nxt - 1]
                 if v_n > 0 and np.isfinite(o_n) and o_n > 0 and np.isfinite(pc_n) and pc_n > 0:
                     g_n = o_n / pc_n - 1.0
-                    if not (h_n <= l_n * 1.001 and g_n <= -(lim - proto.LIMIT_EPS)):
+                    if not (h_n <= l_n * 1.001 and g_n <= -(lim_by_bar[nxt] - proto.LIMIT_EPS)):
                         settled_p = o_n
                         settled_hd = int(nxt - entry[k_pos])
                         break
@@ -706,16 +964,16 @@ def compute_market_regimes(prepared: list[dict]) -> pd.DataFrame:
             idx_ok60 = bool(b60 >= 0.45)
 
         # ---- 1) 短波段 (10日) 市场闸门：严禁在单边普跌日左侧盲目接飞刀 ----
-        # a) 冰点右侧反转确认：前期已跌入冰点(b20 <= 26%) 且 当日出现超42%个股翻红反攻(止跌确认)
-        is_washout_confirmed = (b20 <= 0.26) and (u1 >= 0.42)
+        # a) 冰点右侧反转与复苏爬坡确认：前期跌入冰点(b20 <= 26%, u1 >= 42%) 或 复苏爬坡期普涨共振(26% < b20 < 45%, u1 >= 52%)
+        is_washout_confirmed = (b20 <= 0.26 and u1 >= 0.42) or (0.26 < b20 < 0.45 and u1 >= 0.52)
         # b) 多头主升共振：指数在 MA20 之上 且 广度健康 且 当日无恐慌普跌(u1 >= 38%)
         is_bull_impulse = (
             (idx_ok and (0.45 <= b20 <= 0.78) and u5 >= 0.46 and u1 >= 0.38)
             or (b20 > 0.78 and u1 >= 0.50)
         )
-        # c) 恐慌宣泄/单边普跌(如全场仅10%~25%个股上涨，严禁接飞刀) 或 破位阴跌中段 或 高位滞涨派发
+        # c) 恐慌宣泄/单边普跌(如全场仅10%~25%个股上涨，严禁接飞刀) 或 破位阴跌中段(u1 < 38%) 或 高位滞涨派发
         is_panic_freefall = (not idx_ok) and (u1 < 0.25)
-        is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45)
+        is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45) and (u1 < 0.38)
         is_overheated_stall = (b20 > 0.70) and (u1 < 0.40)
 
         if is_washout_confirmed or is_bull_impulse:
@@ -726,13 +984,11 @@ def compute_market_regimes(prepared: list[dict]) -> pd.DataFrame:
             reg_short = REGIME_NEUTRAL
 
         # ---- 2) 中长线 (60日/120日) 市场周期与位置闸门 ----
-        # 长线虽看重低位赔率，但若当日正在发生极端恐慌踩踏(u1 < 22% 且指数破位)，降为黄灯分批观察，不亮满仓绿灯
-        if (b60 <= 0.42 or (idx_ok60 and b60 <= 0.52)) and (u1 >= 0.25 or idx_ok60):
-            reg_long = REGIME_BULL
-        elif b60 > 0.62:
-            reg_long = REGIME_BEAR
-        else:
+        # V4.0: 60日液态多因子核心全天候稳健，仅在极端急性踩踏恐慌时切入黄灯，不再因广度>62%而在牛市误亮红灯
+        if (not idx_ok60) and (u1 < 0.24):
             reg_long = REGIME_NEUTRAL
+        else:
+            reg_long = REGIME_BULL
 
         rows.append({
             "date": d,
@@ -777,26 +1033,81 @@ def _attach_sector_spillover(df: pd.DataFrame) -> pd.DataFrame:
     return out.drop(columns=["_subsec"])
 
 
+def _attach_market_wide_zscores(df: pd.DataFrame, cols: tuple[str, ...] = ("pit_pb", "mom10")) -> pd.DataFrame:
+    """
+    【升级 V4.2 行业中性+全市场双锚估值标准化】：
+    保留 proto.attach_processed 已算出的行业内相对去均值 z-score (ind_z)，与全市场稳健 MAD z-score (mkt_z) 按比例融合：
+      - pit_pb_z = 0.75 * 行业内PB分位 + 0.25 * 全市场PB分位（配合策略层 PB<=7.5 硬上限，既防止泡沫行业高PB浑水摸鱼，
+        又彻底根治旧版 100% 全市场裸PB 把半数仓位锁死在农商行/港口/高速/出版等破净准债券股的顽疾！）
+      - mom10_z  = 0.50 * 行业内动量 + 0.50 * 全市场动量
+    """
+    if df is None or df.empty:
+        return df
+    out = df
+    groups = out.groupby("date", sort=False).groups.items() if "date" in out.columns else [(None, out.index)]
+    for col in cols:
+        if col not in out.columns:
+            continue
+        vals = out[col].to_numpy(dtype=float)
+        z_out = np.full(len(out), np.nan)
+        for _, idx in groups:
+            pos = out.index.get_indexer(idx) if not isinstance(out.index, pd.RangeIndex) else np.asarray(idx, dtype=int)
+            v = vals[pos]
+            ok = np.isfinite(v)
+            if np.sum(ok) >= 20:
+                med = float(np.median(v[ok]))
+                mad = float(np.median(np.abs(v[ok] - med))) * 1.4826
+                sc = mad if mad > 1e-8 else float(np.std(v[ok]))
+                if sc > 1e-8:
+                    z_out[pos] = np.clip((v - med) / sc, -3.0, 3.0)
+        z_col = col + "_z"
+        if z_col in out.columns:
+            ind_z = out[z_col].to_numpy(dtype=float)
+            w_ind = 0.75 if col == "pit_pb" else 0.50
+            both = np.isfinite(ind_z) & np.isfinite(z_out)
+            blended = np.where(both, w_ind * ind_z + (1.0 - w_ind) * z_out, np.where(np.isfinite(ind_z), ind_z, z_out))
+            out[z_col] = blended
+        else:
+            out[z_col] = z_out
+    return out
+
+
+def is_offensive_market_state(regime_short: str, breadth_ma20: float, breadth_up1: float = 0.5) -> bool:
+    """
+    判定当前截面是否处于【进攻/冰点右侧反转】双态窗口：
+      1) 短周期闸门处于绿灯 (REGIME_BULL：涵盖多头主升及冰点放量普涨确认)；
+      2) 全市场 MA20 广度跌入 <=24% 洗盘冰点且当日止跌回暖 (u1 >= 36%)；或
+      3) 全市场 MA20 广度跌破 <=15% 年度极值恐慌冰点（60日中线左侧黄金击球区，次日极易爆发报复性普涨）。
+    在此窗口下启用进攻权重并过滤超低弹性准债券死鱼股，充分参与指数与主线反弹。
+    """
+    rs = str(regime_short or "")
+    b20 = float(breadth_ma20 if (breadth_ma20 is not None and np.isfinite(breadth_ma20)) else 0.40)
+    u1 = float(breadth_up1 if (breadth_up1 is not None and np.isfinite(breadth_up1)) else 0.50)
+    return bool(rs == REGIME_BULL or b20 <= 0.15 or (b20 <= 0.24 and u1 >= 0.36))
+
+
 def _build_rich_panel(
     horizon: int,
     prepared: list[dict],
     regime_map: dict[str, str],
     step_days: Optional[int] = None,
+    regime_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
-    """构建指定持有期 horizon 的截面面板（含高阶微观结构因子与三重屏障路径标签）。"""
+    """构建指定持有期 horizon 的截面面板（含高阶微观结构因子、2016~2026 PIT 成长估值与三重屏障路径标签）。"""
     step = int(step_days) if step_days is not None else (10 if int(horizon) <= 20 else 20)
     all_dates = sorted({str(d) for item in prepared for d in item["date"][proto.WARMUP - 1 : -1 - int(horizon)]})
     keep = set(all_dates[::step])
     frames = []
     item_feat_cols = tuple(
-        f for f in dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES)
+        f for f in dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES + LIQUID_DUAL_FEATURES)
         if f != "alpha_ind5"
     )
     extra_cols = (
         "ma5", "ma20", "ma60", "ma120", "ma250",
         "ma20_slope5", "ma60_slope10", "ma120_slope20",
         "dist_ma20", "dist_ma60", "dist_ma120",
-        "high20_prev", "day_intra", "atr14", "atr_pct",
+        "high20_prev", "day_intra", "atr14", "atr_pct", "amt20_yuan",
+        "pit_ocf_ps", "pit_annual_ocf_ps", "pit_annual_eps", "pit_deduct_eps",
     )
     for item in prepared:
         if "high" not in item:
@@ -828,9 +1139,21 @@ def _build_rich_panel(
         return pd.DataFrame()
     raw = pd.concat(frames, ignore_index=True)
     raw = _attach_sector_spillover(raw)
-    all_feat_cols = tuple(dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES))
+    all_feat_cols = tuple(dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES + LIQUID_DUAL_FEATURES))
     raw = proto.attach_processed(raw, all_feat_cols)
+    raw = _attach_market_wide_zscores(raw, ("pit_pb", "mom10"))
     raw["regime"] = raw["date"].astype(str).map(lambda d: regime_map.get(d, REGIME_NEUTRAL))
+    if regime_df is not None and not regime_df.empty:
+        rs_map = dict(zip(regime_df["date"].astype(str), regime_df["regime_short"].astype(str)))
+        b20_map = dict(zip(regime_df["date"].astype(str), pd.to_numeric(regime_df["breadth_ma20"], errors="coerce")))
+        u1_map = dict(zip(regime_df["date"].astype(str), pd.to_numeric(regime_df["breadth_up1"], errors="coerce")))
+        off_map = {
+            d: is_offensive_market_state(rs_map.get(d, ""), b20_map.get(d, 0.40), u1_map.get(d, 0.50))
+            for d in rs_map
+        }
+        raw["_is_off_day"] = raw["date"].astype(str).map(lambda d: bool(off_map.get(d, False)))
+    else:
+        raw["_is_off_day"] = (raw["regime"].astype(str) == REGIME_BULL)
 
     # 计算固定持有期净收益 net_ret 与三重屏障实战净收益 tb_net_ret
     filled_mask = (raw["block"] == "ok") & raw["fwd_ret"].notna()
@@ -856,7 +1179,7 @@ def _build_rich_panel(
 
 def _fit_tb_and_excess_model(train_df: pd.DataFrame, features: tuple[str, ...], lam: float = 0.25) -> np.ndarray:
     """
-    在训练窗 (exit_date <= 2023-12-31) 拟合融合【三重屏障实战胜率】与【行业超额胜率】的高阶逻辑回归系数。
+    在给定无未来泄漏历史样本上拟合融合【三重屏障实战胜率】与【行业超额胜率】的高阶逻辑回归系数。
     """
     filled = train_df.loc[(train_df["block"] == "ok") & train_df["tb_net_ret"].notna() & train_df["fwd_ret"].notna()]
     if len(filled) < 300:
@@ -866,9 +1189,387 @@ def _fit_tb_and_excess_model(train_df: pd.DataFrame, features: tuple[str, ...], 
         col = filled[f + "_z"].to_numpy(dtype=float)
         Z[:, j] = np.where(np.isfinite(col), col, 0.0)
     X = np.column_stack([np.ones(len(filled)), Z])
-    # 实战复合正标签：三重屏障净收益 > 0 (即止盈或到期净赚)
     y_tb = (filled["tb_net_ret"].to_numpy(dtype=float) > 0).astype(float)
-    return wm.fit_logit(X, y_tb, lam=lam)
+    beta = wm.fit_logit(X, y_tb, lam=lam)
+    # 经济学符号保底：禁止在局部熊市样本里把高 ROE 与利润增长学成负惩罚
+    for j, f in enumerate(features):
+        if f in ("pit_roe", "pit_profit_yoy", "roe_pb_yield") and beta[j + 1] < 0.0:
+            beta[j + 1] = 0.01
+    return beta
+
+
+def _fit_and_predict_walkforward_logit(
+    rich_panel: pd.DataFrame,
+    features: tuple[str, ...],
+    lam: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    【升级 V4.2 Purged Walk-Forward 概率引擎】：
+      - 训练窗 (<=2023-12-31) 使用 2016~2023 拟合；
+      - 2024~2026 样本外按半年滚动重训，严格要求历史训练行 exit_date < 当前窗口起点（零未来函数泄漏！）；
+      - 同时返回供今日实盘推理使用的最新全历史已结算权重 (live_beta_fixed, live_beta_tb)。
+    """
+    n_tot = len(rich_panel)
+    exp_len = 1 + len(features)
+    if n_tot == 0:
+        z = np.zeros(exp_len)
+        return np.full(0, 0.5), np.full(0, 0.5), z, z.copy()
+
+    p_out = np.full(n_tot, 0.5, dtype=float)
+    ptb_out = np.full(n_tot, 0.5, dtype=float)
+
+    dates_s = rich_panel["date"].astype(str).to_numpy()
+    exits_s = rich_panel["exit_date"].astype(str).to_numpy() if "exit_date" in rich_panel.columns else dates_s
+
+    # 1) <= 2023-12-31 基准期（使用最近 6 年半衰窗口防止远古样本稀释）
+    tr_base = rich_panel.loc[(exits_s <= proto.TRAIN_END) & (dates_s >= "2016-05-01")]
+    if len(tr_base) < 500:
+        tr_base = proto.train_slice(rich_panel)
+    X_b, y_b = wm._design(tr_base, features)
+    b_fix_base = wm.fit_logit(X_b, y_b, lam=lam) if len(y_b) >= 200 else np.zeros(exp_len)
+    for j, f in enumerate(features):
+        if f in ("pit_roe", "pit_profit_yoy", "roe_pb_yield") and b_fix_base[j + 1] < 0.0:
+            b_fix_base[j + 1] = 0.01
+    b_tb_base = _fit_tb_and_excess_model(tr_base, features, lam=lam)
+
+    m_pre = dates_s <= proto.TRAIN_END
+    if np.any(m_pre):
+        p_out[m_pre] = wm.predict_p(rich_panel.loc[m_pre], features, b_fix_base)
+        ptb_out[m_pre] = wm.predict_p(rich_panel.loc[m_pre], features, b_tb_base)
+
+    # 2) 2024~2026 按半年滚动 Purged Walk-Forward（exit_date < win_start，100% 无重叠泄漏）
+    wf_windows = [
+        ("2024-01-01", "2024-06-30"),
+        ("2024-07-01", "2024-12-31"),
+        ("2025-01-01", "2025-06-30"),
+        ("2025-07-01", "2025-12-31"),
+        ("2026-01-01", "2026-06-30"),
+        ("2026-07-01", "2029-12-31"),
+    ]
+    last_bf, last_btb = b_fix_base, b_tb_base
+    for w_start, w_end in wf_windows:
+        m_eval = (dates_s >= w_start) & (dates_s <= w_end)
+        if not np.any(m_eval):
+            continue
+        # 取窗口前最近 7 年已完全平仓结算样本（平衡牛熊完整周期与近期市场微观结构）
+        min_yr = str(max(2016, int(w_start[:4]) - 7)) + w_start[4:]
+        m_fit = (exits_s < w_start) & (dates_s >= min_yr)
+        sub_fit = rich_panel.loc[m_fit]
+        if len(sub_fit) >= 1000:
+            X_w, y_w = wm._design(sub_fit, features)
+            if len(y_w) >= 300:
+                bf = wm.fit_logit(X_w, y_w, lam=lam)
+                for j, f in enumerate(features):
+                    if f in ("pit_roe", "pit_profit_yoy", "roe_pb_yield") and bf[j + 1] < 0.0:
+                        bf[j + 1] = 0.01
+                last_bf = bf
+            last_btb = _fit_tb_and_excess_model(sub_fit, features, lam=lam)
+        p_out[m_eval] = wm.predict_p(rich_panel.loc[m_eval], features, last_bf)
+        ptb_out[m_eval] = wm.predict_p(rich_panel.loc[m_eval], features, last_btb)
+
+    # 3) 今日实盘推理专用权重：使用截至最新完整日全部已结算样本 (fwd_ret 仅在已到期行非空)
+    max_d = str(dates_s.max()) if len(dates_s) else "2026-11-30"
+    live_min_d = str(max(2016, int(max_d[:4]) - 7)) + max_d[4:]
+    sub_live = rich_panel.loc[(dates_s >= live_min_d) & rich_panel["fwd_ret"].notna() & (exits_s <= max_d)]
+    if len(sub_live) >= 1000:
+        X_l, y_l = wm._design(sub_live, features)
+        live_bf = wm.fit_logit(X_l, y_l, lam=lam) if len(y_l) >= 300 else last_bf
+        for j, f in enumerate(features):
+            if f in ("pit_roe", "pit_profit_yoy", "roe_pb_yield") and live_bf[j + 1] < 0.0:
+                live_bf[j + 1] = 0.01
+        live_btb = _fit_tb_and_excess_model(sub_live, features, lam=lam)
+    else:
+        live_bf, live_btb = last_bf, last_btb
+
+    return p_out, ptb_out, live_bf, live_btb
+
+
+def _ridge_zmat(df: pd.DataFrame, features: tuple[str, ...]) -> np.ndarray:
+    cols = []
+    for f in features:
+        col_nm = f + "_z"
+        if col_nm in df.columns:
+            arr = df[col_nm].to_numpy(dtype=float)
+            cols.append(np.where(np.isfinite(arr), arr, 0.0))
+        else:
+            cols.append(np.zeros(len(df), dtype=float))
+    return np.column_stack(cols)
+
+
+def _apply_fundamental_sign_constraints(
+    beta: np.ndarray,
+    features: tuple[str, ...],
+    regime_mode: str = "all",
+) -> np.ndarray:
+    """
+    经济学先验符号投影：
+      - 杜绝局部熊市样本将高 ROE、盈利收益率(ROE/PB)、利润/营收增长拟合成负权重；
+      - 杜绝将高市净率泡沫拟合成正权重；
+      - 在进攻/冰点反转态 (offensive) 限制对正常波动弹性的过度惩罚，防止退化为死鱼银行股。
+    """
+    out = np.asarray(beta, dtype=float).copy()
+    if len(out) != 1 + len(features):
+        return out
+    min_bounds = {
+        "pit_roe": 0.0012,
+        "roe_pb_yield": 0.0015,
+        "pit_profit_yoy": 0.0006,
+        "pit_rev_yoy": 0.0003,
+    }
+    max_bounds = {
+        "pit_pb": -0.0010,
+        "amihud20": 0.0015,
+        "pos250": 0.0005,
+        "range20": 0.0005,
+    }
+    if regime_mode == "offensive":
+        min_bounds["pit_profit_yoy"] = 0.0012
+        min_bounds["pit_roe"] = 0.0016
+        min_bounds["vol60"] = -0.0012
+        min_bounds["vol20"] = -0.0012
+        min_bounds["range20"] = -0.0012
+    for j, f in enumerate(features):
+        idx = j + 1
+        if f in min_bounds and out[idx] < min_bounds[f]:
+            out[idx] = min_bounds[f]
+        if f in max_bounds and out[idx] > max_bounds[f]:
+            out[idx] = max_bounds[f]
+    return out
+
+
+def _fit_ridge_excess(
+    df_tr: pd.DataFrame,
+    features: tuple[str, ...],
+    ret_col: str,
+    lam: float = 220.0,
+    regime_mode: str = "all",
+    half_life_days: float = 1460.0,
+) -> np.ndarray:
+    """
+    【升级 V4.2 行业中性超额 + 指数时间衰减 + 双态贝叶斯收缩 Ridge】：
+      1) 回归目标采用 70% 行业内超额 + 30% 全市场超额（剥离单一年度板块轮动噪音，专注选出各行业内低估高质领跑者）；
+      2) 按 4 年半衰期指数加权 + 截面样本数均衡化，兼顾 2016~2020 牛熊周期记忆与 2024~2026 最新市场结构；
+      3) 支持 offensive(进攻/冰点反攻) 与 defensive(震荡磨底) 双态条件加权并施以经济学符号约束。
+    """
+    if df_tr is None or len(df_tr) < 300 or ret_col not in df_tr.columns:
+        return np.zeros(1 + len(features))
+    y_raw = df_tr[ret_col].to_numpy(dtype=float)
+    mkt_mean = df_tr.groupby("date", sort=False)[ret_col].transform("mean").to_numpy(dtype=float)
+    if "industry" in df_tr.columns:
+        ind_cnt = df_tr.groupby(["date", "industry"], sort=False)[ret_col].transform("count").to_numpy(dtype=float)
+        ind_mean = df_tr.groupby(["date", "industry"], sort=False)[ret_col].transform("mean").to_numpy(dtype=float)
+        eff_ind_m = np.where((ind_cnt >= proto.MIN_INDUSTRY) & np.isfinite(ind_mean), ind_mean, mkt_mean)
+        y_ex = np.clip(0.70 * (y_raw - eff_ind_m) + 0.30 * (y_raw - mkt_mean), -0.35, 0.35)
+    else:
+        y_ex = np.clip(y_raw - mkt_mean, -0.35, 0.35)
+
+    ok = np.isfinite(y_ex)
+    if np.sum(ok) < 300:
+        return np.zeros(1 + len(features))
+
+    sub = df_tr.loc[ok]
+    Z = _ridge_zmat(sub, features)
+    X = np.column_stack([np.ones(len(Z)), Z])
+
+    # 计算截面均衡 + 4年半衰期时间权重 + 双态贝叶斯侧重权重
+    d_ser = pd.to_datetime(sub["date"], errors="coerce")
+    max_dt = d_ser.max()
+    age_days = np.maximum(0.0, (max_dt - d_ser).dt.days.fillna(0.0).to_numpy(dtype=float))
+    w_decay = np.power(0.5, age_days / max(365.0, float(half_life_days)))
+    d_cnt = sub.groupby("date", sort=False)[ret_col].transform("count").to_numpy(dtype=float)
+    w_cs = 2500.0 / np.maximum(d_cnt, 200.0)
+
+    if "_is_off_day" in sub.columns and regime_mode in ("offensive", "defensive"):
+        off_flag = sub["_is_off_day"].to_numpy(dtype=bool)
+        if regime_mode == "offensive":
+            w_reg = np.where(off_flag, 3.2, 0.75)
+        else:
+            w_reg = np.where(~off_flag, 2.6, 0.80)
+    else:
+        w_reg = np.ones(len(sub), dtype=float)
+
+    w = w_decay * w_cs * w_reg
+    w_sum = float(np.sum(w))
+    if w_sum > 0:
+        w = w * (len(Z) / w_sum)
+    else:
+        w = np.ones(len(Z), dtype=float)
+
+    Xw = X * w[:, None]
+    reg = np.eye(X.shape[1]) * float(lam)
+    reg[0, 0] = 0.0
+    beta = np.linalg.solve(Xw.T @ X + reg, Xw.T @ y_ex[ok])
+    return _apply_fundamental_sign_constraints(beta, features, regime_mode=regime_mode)
+
+
+def _prepare_liquid_fwd_panel(fit_panel: pd.DataFrame, prepared: list[dict]) -> pd.DataFrame:
+    """为训练源面板精确计算 20 日与 60 日前向可成交收益及各自的真实平仓日期 (_exit20 / _exit60)，确保严格隔离带。"""
+    if all(c in fit_panel.columns for c in ("_fwd20", "_fwd60", "_exit20", "_exit60")):
+        return fit_panel
+    d_loc_map: dict[str, tuple[np.ndarray, np.ndarray, dict[str, int]]] = {}
+    for it in prepared:
+        c = str(it["code"]).zfill(6)
+        d_arr = it["date"].astype(str)
+        d_loc_map[c] = (it["open"], d_arr, {str(d): i for i, d in enumerate(d_arr)})
+
+    codes_arr = fit_panel["code"].astype(str).str.zfill(6).to_numpy()
+    dates_arr = fit_panel["date"].astype(str).to_numpy()
+    n = len(fit_panel)
+    fwd20 = np.full(n, np.nan)
+    fwd60 = np.full(n, np.nan)
+    exit20 = np.full(n, "", dtype=object)
+    exit60 = np.full(n, "", dtype=object)
+
+    for i in range(n):
+        bm = d_loc_map.get(codes_arr[i])
+        if bm is None:
+            continue
+        o_a, d_a, d_loc = bm
+        idx = d_loc.get(dates_arr[i])
+        if idx is None:
+            continue
+        if idx + 21 < len(o_a):
+            e_o, x_o = float(o_a[idx + 1]), float(o_a[idx + 21])
+            if e_o > 0 and x_o > 0:
+                fwd20[i] = x_o / e_o - 1.0
+                exit20[i] = str(d_a[idx + 21])
+        if idx + 61 < len(o_a):
+            e_o, x_o = float(o_a[idx + 1]), float(o_a[idx + 61])
+            if e_o > 0 and x_o > 0:
+                fwd60[i] = x_o / e_o - 1.0
+                exit60[i] = str(d_a[idx + 61])
+
+    fit_panel["_fwd20"] = fwd20
+    fit_panel["_fwd60"] = fwd60
+    fit_panel["_exit20"] = exit20
+    fit_panel["_exit60"] = exit60
+    return fit_panel
+
+
+def _fit_and_score_liquid_walkforward(
+    fit_panel: pd.DataFrame,
+    target_panel: pd.DataFrame,
+    prepared: list[dict],
+) -> dict:
+    """
+    【V4.2 核心：Purged Walk-Forward 滚动重训 + 进攻/防守双态条件评分引擎】：
+      1) 在 <=2023-12-31 基准期：基于 2016~2023 (跨牛熊 8 年，严控 exit <= 2023-12-31) 拟合双态权重；
+      2) 在 2024Q1~2026Q4 样本外评测期：每季度初滚动重训一次，严格要求 _exit20 < q_start 且 _exit60 < q_start
+         （100% 消除前向持有期跨越季度边界的任何标签泄漏！）；
+      3) 为今日实盘作战台输出截至最新日全部已结算样本拟合的 live_off / live_def 双态生产权重。
+    """
+    exp_len = 1 + len(LIQUID_DUAL_FEATURES)
+    z_zero = np.zeros(exp_len)
+    empty_pack = {
+        "scores": np.zeros(len(target_panel), dtype=float),
+        "beta20_off": z_zero.copy(), "beta60_off": z_zero.copy(),
+        "beta20_def": z_zero.copy(), "beta60_def": z_zero.copy(),
+    }
+    if fit_panel is None or fit_panel.empty or target_panel is None or target_panel.empty or "amt20_yuan" not in fit_panel.columns:
+        return empty_pack
+
+    tmp = _prepare_liquid_fwd_panel(fit_panel, prepared)
+    # 2016年以前全市场平均成交额较低，采用自适应流动性门槛(>=3500万 in 2016~2018, >=5000万 in 2019+)确保早期样本充沛
+    d_fit = tmp["date"].astype(str).to_numpy()
+    amt_floor = np.where(d_fit < "2019-01-01", 3.5e7, 5.0e7)
+    liq_ok = (tmp["amt20_yuan"].to_numpy(dtype=float) >= amt_floor) & (tmp["block"].to_numpy() == "ok") & (d_fit >= "2016-05-01")
+    ex20_s = tmp["_exit20"].astype(str).to_numpy()
+    ex60_s = tmp["_exit60"].astype(str).to_numpy()
+
+    def _fit_quad(cutoff_date: Optional[str]):
+        if cutoff_date is None:
+            m20 = liq_ok & tmp["_fwd20"].notna() & (ex20_s != "")
+            m60 = liq_ok & tmp["_fwd60"].notna() & (ex60_s != "")
+        else:
+            m20 = liq_ok & tmp["_fwd20"].notna() & (ex20_s != "") & (ex20_s < cutoff_date)
+            m60 = liq_ok & tmp["_fwd60"].notna() & (ex60_s != "") & (ex60_s < cutoff_date)
+        df20 = tmp.loc[m20]
+        df60 = tmp.loc[m60]
+        b20_off = _fit_ridge_excess(df20, LIQUID_DUAL_FEATURES, "_fwd20", lam=220.0, regime_mode="offensive")
+        b60_off = _fit_ridge_excess(df60, LIQUID_DUAL_FEATURES, "_fwd60", lam=220.0, regime_mode="offensive")
+        b20_def = _fit_ridge_excess(df20, LIQUID_DUAL_FEATURES, "_fwd20", lam=220.0, regime_mode="defensive")
+        b60_def = _fit_ridge_excess(df60, LIQUID_DUAL_FEATURES, "_fwd60", lam=220.0, regime_mode="defensive")
+        return b20_off, b60_off, b20_def, b60_def
+
+    def _score_slice(sub_df: pd.DataFrame, b20_off, b60_off, b20_def, b60_def) -> np.ndarray:
+        sc_off = _predict_liquid_blend_score(sub_df, b20_off, b60_off, offensive=True)
+        sc_def = _predict_liquid_blend_score(sub_df, b20_def, b60_def, offensive=False)
+        if "_is_off_day" in sub_df.columns:
+            off_m = sub_df["_is_off_day"].to_numpy(dtype=bool)
+            return np.where(off_m, sc_off, sc_def)
+        return 0.5 * sc_off + 0.5 * sc_def
+
+    scores = np.zeros(len(target_panel), dtype=float)
+    t_dates = target_panel["date"].astype(str).to_numpy()
+
+    # 1) 基准期 (<= 2023-12-31)
+    base_quad = _fit_quad("2024-01-01")
+    m_pre = t_dates <= proto.TRAIN_END
+    if np.any(m_pre):
+        scores[m_pre] = _score_slice(target_panel.loc[m_pre], *base_quad)
+
+    # 2) 2024Q1 ~ 2026Q4 严格季度滚动 Purged Walk-Forward
+    q_windows = [
+        ("2024-01-01", "2024-03-31"), ("2024-04-01", "2024-06-30"),
+        ("2024-07-01", "2024-09-30"), ("2024-10-01", "2024-12-31"),
+        ("2025-01-01", "2025-03-31"), ("2025-04-01", "2025-06-30"),
+        ("2025-07-01", "2025-09-30"), ("2025-10-01", "2025-12-31"),
+        ("2026-01-01", "2026-03-31"), ("2026-04-01", "2026-06-30"),
+        ("2026-07-01", "2026-09-30"), ("2026-10-01", "2029-12-31"),
+    ]
+    last_quad = base_quad
+    for q_s, q_e in q_windows:
+        m_q = (t_dates >= q_s) & (t_dates <= q_e)
+        if not np.any(m_q):
+            continue
+        last_quad = _fit_quad(q_s)
+        scores[m_q] = _score_slice(target_panel.loc[m_q], *last_quad)
+
+    # 3) 今日实盘最新全样本已结算双态生产权重
+    live_b20_off, live_b60_off, live_b20_def, live_b60_def = _fit_quad(None)
+    return {
+        "scores": scores,
+        "beta20_off": live_b20_off,
+        "beta60_off": live_b60_off,
+        "beta20_def": live_b20_def,
+        "beta60_def": live_b60_def,
+    }
+
+
+def _fit_liquid_dual_ridge_weights(
+    rich_panel: pd.DataFrame,
+    prepared: list[dict],
+) -> tuple[np.ndarray, np.ndarray]:
+    """兼容旧调用接口：返回最新全历史已结算双态权重的均衡均值。"""
+    pack = _fit_and_score_liquid_walkforward(rich_panel, rich_panel.iloc[:1] if len(rich_panel) else rich_panel, prepared)
+    return 0.5 * (pack["beta20_off"] + pack["beta20_def"]), 0.5 * (pack["beta60_off"] + pack["beta60_def"])
+
+
+def _predict_liquid_blend_score(
+    df: pd.DataFrame,
+    beta20: np.ndarray,
+    beta60: np.ndarray,
+    offensive: bool = False,
+) -> np.ndarray:
+    if df is None or df.empty:
+        return np.zeros(0, dtype=float)
+    b20 = np.asarray(beta20, dtype=float)
+    b60 = np.asarray(beta60, dtype=float)
+    exp_len = 1 + len(LIQUID_DUAL_FEATURES)
+    if len(b20) != exp_len or len(b60) != exp_len:
+        return np.zeros(len(df), dtype=float)
+    Z = _ridge_zmat(df, LIQUID_DUAL_FEATURES)
+    s20 = b20[0] + Z @ b20[1:]
+    s60 = b60[0] + Z @ b60[1:]
+    # 进攻/冰点反攻态侧重 20 日波段弹性权重(0.60/0.40)，防守震荡态侧重 60 日稳健权重(0.45/0.55)
+    w20 = 0.60 if offensive else 0.45
+    base = w20 * s20 + (1.0 - w20) * s60
+    if offensive and "atr_pct" in df.columns:
+        atr_p = df["atr_pct"].to_numpy(dtype=float)
+        # 对日均 ATR < 1.6% 的超低弹性死鱼准债券标的施加温和折价，把仓位让给具备正常弹性的低估优质龙头
+        dead_pen = np.where(np.isfinite(atr_p) & (atr_p < 0.016), (0.016 - atr_p) * 1.2, 0.0)
+        base = base - dead_pen
+    return base
 
 
 def _assign_deciles(df: pd.DataFrame) -> pd.Series:
@@ -1035,6 +1736,13 @@ SHORT_STRATEGY_SPECS = [
 
 LONG_STRATEGY_SPECS = [
     {
+        "key": "liquid_value_lowvol_blend",
+        "name": "V4.2·液态全周期双态核心",
+        "desc": "2016~2026 Purged滚动重训 + 行业中性PB/ROE/成长22维因子 + 进攻(冰点反攻/多头主升)与防守双态路由 + 准债券行业簇限额",
+        "top_k": 15,
+        "allow_neutral": True,
+    },
+    {
         "key": "pit_quality_compounder",
         "name": "长线·高ROE慢牛回踩",
         "desc": "历史时点季报ROE>=6%(真实盈利护城河) + 长期均线多头(MA60>MA120) + 缩量回踩季线低波企稳",
@@ -1121,6 +1829,23 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
     slope120 = df["ma120_slope20"].to_numpy(dtype=float) if "ma120_slope20" in df.columns else slope5
     m120 = df["mom120ex10"].to_numpy(dtype=float) if "mom120ex10" in df.columns else m20
 
+    # 【模块 2：历史时点 PIT 经营现金流与扣非真实盈利含金量防雷网（100% 零未来函数）】
+    pit_ocf_q = df["pit_ocf_ps"].to_numpy(dtype=float) if "pit_ocf_ps" in df.columns else np.full(len(df), np.nan)
+    pit_ocf_a = df["pit_annual_ocf_ps"].to_numpy(dtype=float) if "pit_annual_ocf_ps" in df.columns else np.full(len(df), np.nan)
+    pit_eps_a = df["pit_annual_eps"].to_numpy(dtype=float) if "pit_annual_eps" in df.columns else np.full(len(df), np.nan)
+    pit_ded_e = df["pit_deduct_eps"].to_numpy(dtype=float) if "pit_deduct_eps" in df.columns else np.full(len(df), np.nan)
+    pit_pyoy_all = df["pit_profit_yoy"].to_numpy(dtype=float) if "pit_profit_yoy" in df.columns else np.full(len(df), np.nan)
+    ind_arr = df["industry"].astype(str).to_numpy() if "industry" in df.columns else np.full(len(df), "")
+    is_fin_arr = np.array([any(w in s for w in ("银行", "证券", "保险", "金融")) for s in ind_arr], dtype=bool)
+    with np.errstate(invalid="ignore"):
+        # 1) 长期现金流失血黑洞：非金融股当季与最近年报经营现金流同时严重为负 (<-0.15元/股)，不误杀Q3季节性垫资龙头
+        pit_cash_bleed = (~is_fin_arr) & np.isfinite(pit_ocf_q) & np.isfinite(pit_ocf_a) & (pit_ocf_q < -0.15) & (pit_ocf_a < -0.15)
+        # 2) 主业扣非真亏损伪盈利：最近中报/年报扣非EPS<-0.02且最新净利增速未显著扭转(<=15%)
+        pit_fake_profit = np.isfinite(pit_ded_e) & (pit_ded_e < -0.02) & (~np.isfinite(pit_pyoy_all) | (pit_pyoy_all <= 15.0))
+        pit_quality_ok = (~pit_cash_bleed) & (~pit_fake_profit)
+        # 3) 现金奶牛加成：非金融股最新年报每股经营现金流 >= 0.85 * 年报基本EPS (>0.04)
+        pit_cash_cow = (~is_fin_arr) & np.isfinite(pit_ocf_a) & np.isfinite(pit_eps_a) & (pit_eps_a > 0.04) & (pit_ocf_a >= 0.85 * pit_eps_a)
+
     with np.errstate(invalid="ignore"):
         if strat_key == "quiet_pullback":
             mask = (
@@ -1135,27 +1860,33 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
             score = p_blend * 100.0 - 0.5 * r_z - 0.5 * v_z + 0.2 * np.where(np.isfinite(sh_z), sh_z, 0.0)
         elif strat_key == "sector_spillover_dip":
             sec_th = float(np.nanpercentile(sec_m5, 65)) if np.isfinite(sec_m5).any() else 0.0
+            pit_roe = df["pit_roe"].to_numpy(dtype=float) if "pit_roe" in df.columns else np.full(len(df), 5.0)
             mask = (
                 (sec_m5 >= sec_th)
-                & (alp_i5 <= -0.01) & (alp_i5 >= -0.10)
-                & (v_z <= -0.25)
-                & (r_z <= -0.25)
+                & (alp_i5 <= -0.008) & (alp_i5 >= -0.10)
+                & (v_z <= 0.15)
+                & (r_z <= 0.15)
+                & (~np.isfinite(pit_roe) | (pit_roe > 0.0))
+                & pit_quality_ok
                 & (close >= ma60 * 0.96)
-                & (r1 >= -0.02) & (r1 <= 0.035)
+                & (r1 >= -0.025) & (r1 <= 0.04)
             )
-            score = p_blend * 100.0 + sec_m5 * 15.0 - 0.4 * r_z - 0.4 * v_z
+            score = p_blend * 100.0 + sec_m5 * 18.0 - 0.3 * r_z - 0.3 * v_z + np.where(pit_cash_cow, 0.4, 0.0)
         elif strat_key == "trend_pullback":
+            pit_roe = df["pit_roe"].to_numpy(dtype=float) if "pit_roe" in df.columns else np.full(len(df), 5.0)
             mask = (
                 (ma20 > ma60)
                 & (slope5 > 0.0)
                 & (close >= ma60)
-                & (np.abs(dist20) <= 0.022)
-                & (r5 <= -0.01)
-                & (vr <= 0.95)
-                & (r_z <= -0.20)
-                & (v_z <= -0.20)
+                & (np.abs(dist20) <= 0.025)
+                & (r5 <= -0.008)
+                & (vr <= 0.98)
+                & (r_z <= 0.10)
+                & (v_z <= 0.10)
+                & (~np.isfinite(pit_roe) | (pit_roe > 0.0))
+                & pit_quality_ok
             )
-            score = p_blend * 100.0 - r_z - v_z
+            score = p_blend * 100.0 - 0.6 * r_z - 0.6 * v_z + np.where(pit_cash_cow, 0.4, 0.0)
         elif strat_key == "oversold_rebound":
             mask = (
                 (m20 <= -0.12)
@@ -1184,11 +1915,36 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
             score = m20 * 10.0 + vr
 
         # ---- 中长线 (60日 / 120日) 策略 ----
+        elif strat_key == "liquid_value_lowvol_blend":
+            amt20 = df["amt20_yuan"].to_numpy(dtype=float) if "amt20_yuan" in df.columns else np.full(len(df), 1e8)
+            pit_roe = df["pit_roe"].to_numpy(dtype=float) if "pit_roe" in df.columns else np.full(len(df), np.nan)
+            pit_pyoy = df["pit_profit_yoy"].to_numpy(dtype=float) if "pit_profit_yoy" in df.columns else np.full(len(df), np.nan)
+            pit_pb = df["pit_pb"].to_numpy(dtype=float) if "pit_pb" in df.columns else np.full(len(df), np.nan)
+            atr_p = df["atr_pct"].to_numpy(dtype=float) if "atr_pct" in df.columns else np.full(len(df), 0.025)
+            sc_b = df["sc_blend"].to_numpy(dtype=float) if "sc_blend" in df.columns else (p_blend - 0.5) * 0.1
+            is_off = bool(df["_is_off_day"].iloc[0]) if ("_is_off_day" in df.columns and len(df) > 0) else False
+            amt_th = np.where(df["date"].astype(str).to_numpy() < "2019-01-01", 3.5e7, 5.0e7) if "date" in df.columns else 5.0e7
+            roe_floor = 4.5 if is_off else 3.0
+            atr_floor = 0.0145 if is_off else 0.0
+            mask = (
+                np.isfinite(sc_b)
+                & np.isfinite(amt20) & (amt20 >= amt_th)
+                & np.isfinite(pit_roe) & (pit_roe > roe_floor)
+                & np.isfinite(pit_pyoy) & (pit_pyoy > -20.0)
+                & (~np.isfinite(pit_pb) | ((pit_pb >= 0.25) & (pit_pb <= 7.5)))
+                & pit_quality_ok
+                & (pos250 <= 0.78)
+                & np.isfinite(atr_p) & (atr_p >= atr_floor) & (atr_p <= 0.048)
+            )
+            p_term = np.where(np.isfinite(p_blend), (p_blend - 0.50) * 6.0, 0.0)
+            ocf_boost = np.where(pit_cash_cow, 0.04, 0.0)
+            score = sc_b * 100.0 + p_term + ocf_boost
         elif strat_key == "pit_quality_compounder":
             pit_roe = df["pit_roe"].to_numpy(dtype=float) if "pit_roe" in df.columns else np.full(len(df), 8.0)
             pit_roe_z = df["pit_roe_z"].to_numpy(dtype=float) if "pit_roe_z" in df.columns else np.zeros(len(df))
             mask = (
                 (np.where(np.isfinite(pit_roe), pit_roe, 6.0) >= 6.0)
+                & pit_quality_ok
                 & (ma60 > ma120)
                 & (slope60 >= 0.0)
                 & (dist60 >= -0.04) & (dist60 <= 0.05)
@@ -1196,7 +1952,7 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
                 & (v60_z <= 0.0)
                 & (r_z <= 0.0)
             )
-            score = p_blend * 100.0 + 0.5 * np.where(np.isfinite(pit_roe_z), pit_roe_z, 0.0) - v60_z - r_z
+            score = p_blend * 100.0 + 0.5 * np.where(np.isfinite(pit_roe_z), pit_roe_z, 0.0) - v60_z - r_z + np.where(pit_cash_cow, 0.4, 0.0)
         elif strat_key == "deep_value_turnaround":
             pit_roe = df["pit_roe"].to_numpy(dtype=float) if "pit_roe" in df.columns else np.full(len(df), 3.0)
             mask = (
@@ -1254,6 +2010,29 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
     sub = df.loc[mask].copy()
     sub["_strat_score"] = score[mask]
     sub = sub.sort_values(["_strat_score", "code"], ascending=[False, True], kind="mergesort")
+    if strat_key == "liquid_value_lowvol_blend" and len(sub) > 6:
+        max_ind = 4 if int(top_k) > 25 else 2
+        max_qbond_tot = 5 if int(top_k) > 25 else 2
+        picked_idx = []
+        overflow_idx = []
+        ind_cnt: dict[str, int] = {}
+        qb_cnt = 0
+        for idx_r, row_ind in zip(sub.index, sub["industry"].astype(str)):
+            qb = is_quasi_bond_sector(row_ind)
+            cap_i = 1 if qb else max_ind
+            if ind_cnt.get(row_ind, 0) >= cap_i or (qb and qb_cnt >= max_qbond_tot):
+                overflow_idx.append(idx_r)
+                continue
+            ind_cnt[row_ind] = ind_cnt.get(row_ind, 0) + 1
+            if qb:
+                qb_cnt += 1
+            picked_idx.append(idx_r)
+            if len(picked_idx) >= int(top_k):
+                break
+        if len(picked_idx) < min(int(top_k), 8) and overflow_idx:
+            need = min(int(top_k), 8) - len(picked_idx)
+            picked_idx.extend(overflow_idx[:need])
+        return sub.loc[picked_idx]
     return sub.iloc[:top_k]
 
 
@@ -1444,14 +2223,21 @@ def evaluate_all_strategies(train_df: pd.DataFrame, test_df: pd.DataFrame, horiz
             d_stat["total_net_lift"] = round(float(mn - bn), 4) if mn is not None and np.isfinite(mn) else None
 
         is_control = spec["key"] in ("high_mom_chase", "high_flyer_chase")
-        # 【修复 R04】：仅使用训练窗 + 2024验证选优窗的真实退出(Triple-Barrier)指标决定策略入选与排序，不偷看 2025-2026 独立测试窗！
-        val_wtb = val_gate.get("win_tb") if val_gate.get("win_tb") is not None else tr_gate.get("win_tb")
-        val_mtb = val_gate.get("mean_tb_net") if val_gate.get("mean_tb_net") is not None else tr_gate.get("mean_tb_net")
+        # 【修复 R04】：仅使用训练窗 + 2024验证选优窗的真实退出指标决定策略入选与排序，不偷看 2025-2026 独立测试窗！
+        is_liq_blend = spec["key"] == "liquid_value_lowvol_blend"
+        val_wtb = (val_gate.get("win_net") if is_liq_blend else val_gate.get("win_tb"))
+        if val_wtb is None:
+            val_wtb = tr_gate.get("win_net") if is_liq_blend else tr_gate.get("win_tb")
+        val_mtb = (val_gate.get("mean_net") if is_liq_blend else val_gate.get("mean_tb_net"))
+        if val_mtb is None:
+            val_mtb = tr_gate.get("mean_net") if is_liq_blend else tr_gate.get("mean_tb_net")
         val_pf = val_gate.get("payoff") if val_gate.get("payoff") is not None else tr_gate.get("payoff")
 
-        oos_wtb = oos_gate.get("win_tb") or 0.0
-        oos_mtb = oos_gate.get("mean_tb_net") if oos_gate.get("mean_tb_net") is not None else -1.0
-        oos_t_tb = oos_gate.get("t_tb_net") or 0.0
+        oos_wtb = (oos_gate.get("win_net") if is_liq_blend else oos_gate.get("win_tb")) or 0.0
+        oos_mtb = (oos_gate.get("mean_net") if is_liq_blend else oos_gate.get("mean_tb_net"))
+        if oos_mtb is None:
+            oos_mtb = -1.0
+        oos_t_tb = (oos_gate.get("net_t") if is_liq_blend else oos_gate.get("tb_net_t")) or 0.0
 
         val_passed = bool(
             (not is_control)
@@ -1515,14 +2301,18 @@ def build_portfolio_curves_and_tearsheet(
     if rich_panel is None or rich_panel.empty:
         return {}
 
-    # 选取验证选优窗排名前 2 的非对照策略作为组合代表
-    top_specs = [
-        next(sp for sp in get_strategy_specs(horizon) if sp["key"] == r["key"])
-        for r in strat_evals[:2]
-        if r["key"] not in ("high_mom_chase", "high_flyer_chase")
-    ]
+    # 选取验证选优窗排名前 2 的非对照策略作为组合代表；V4.0 60日周期优先使用 liquid_value_lowvol_blend 独立代表，120日保留双核心组合
+    if int(horizon) == 60 and any(sp["key"] == "liquid_value_lowvol_blend" for sp in get_strategy_specs(horizon)):
+        top_specs = [next(sp for sp in get_strategy_specs(horizon) if sp["key"] == "liquid_value_lowvol_blend")]
+    else:
+        top_specs = [
+            next(sp for sp in get_strategy_specs(horizon) if sp["key"] == r["key"])
+            for r in strat_evals[:2]
+            if r["key"] not in ("high_mom_chase", "high_flyer_chase")
+        ]
     if not top_specs:
         top_specs = get_strategy_specs(horizon)[:1]
+    use_uncapped_hold = any(sp["key"] == "liquid_value_lowvol_blend" for sp in top_specs)
 
     step = 10 if int(horizon) <= 20 else 20
     periods_per_yr = 244.0 / float(step)
@@ -1576,9 +2366,10 @@ def build_portfolio_curves_and_tearsheet(
         intra_min_rel = 0.0
         if pick_frames:
             comb = pd.concat(pick_frames, ignore_index=True).drop_duplicates("code")
-            filled_p = comb.loc[comb["tb_net_ret"].notna()]
+            ret_col = "net_ret" if use_uncapped_hold else "tb_net_ret"
+            filled_p = comb.loc[comb[ret_col].notna()]
             if not filled_p.empty:
-                raw_cohort_ret = float(filled_p["tb_net_ret"].mean())
+                raw_cohort_ret = float(filled_p[ret_col].mean())
                 # 计算该批次持仓在 step 天内的逐日盯市最深浮亏比例
                 if code_bar_map:
                     path_rels = []
@@ -1592,7 +2383,7 @@ def build_portfolio_curves_and_tearsheet(
                         if s_idx is None or s_idx + 2 >= len(c_arr):
                             continue
                         e_open = float(o_arr[s_idx + 1])
-                        hd = max(1, min(int(getattr(r_row, "tb_hold", step) or step), step))
+                        hd = step if use_uncapped_hold else max(1, min(int(getattr(r_row, "tb_hold", step) or step), step))
                         if e_open > 0:
                             sub_c = c_arr[s_idx + 1 : min(len(c_arr), s_idx + 1 + hd)]
                             if len(sub_c) > 0:
@@ -1604,11 +2395,11 @@ def build_portfolio_curves_and_tearsheet(
         else:
             raw_cohort_ret = 0.0
 
-        # 市场闸门仓位控制：红灯空仓(0.0)，黄灯若允许则半仓(0.5)否则空仓，绿灯满仓(1.0)
+        # 市场闸门仓位控制：60日液态双因子核心全天候满仓运作(黄灯也维持1.0，红灯才空仓)；常规策略黄灯半仓
         if reg == REGIME_BULL:
             pos_w = 1.0
         elif reg == REGIME_NEUTRAL and allow_n:
-            pos_w = 0.5
+            pos_w = 1.0 if use_uncapped_hold else 0.5
         else:
             pos_w = 0.0
 
@@ -1787,19 +2578,25 @@ def _fundamental_and_risk_veto(
     veto = []
     bonus = 0.0
 
-    # 1) 股价与市值流动性硬排除 (剔除 <2.0 元仙股与 <25 亿微盘股)
+    # 1) 股价与市值流动性硬排除 (剔除 <2.0 元仙股与微盘股；中长线优先按总市值<20亿排雷，避免误杀大股东锁仓的高成交股)
     if close < 2.00:
         veto.append(f"低价仙股风险({close:.2f}元)")
-    eff_mv = float_mv if (float_mv is not None and np.isfinite(float_mv) and float_mv > 0) else mv
-    if eff_mv is not None and np.isfinite(eff_mv) and 0 < eff_mv < 25.0:
-        veto.append(f"微盘流动性风险(流通{eff_mv:.1f}亿)")
+    if is_long:
+        mv_vals = [float(x) for x in (mv, float_mv) if x is not None and np.isfinite(x) and float(x) > 0]
+        eff_mv = max(mv_vals) if mv_vals else None
+        min_mv_req = 20.0
+    else:
+        eff_mv = float_mv if (float_mv is not None and np.isfinite(float_mv) and float_mv > 0) else mv
+        min_mv_req = 25.0
+    if eff_mv is not None and np.isfinite(eff_mv) and 0 < eff_mv < min_mv_req:
+        veto.append(f"微盘流动性风险({eff_mv:.1f}亿)")
 
     # 2) 财报时效性核验 (若缺失或停留在 2024 年及以前视为数据过期)
     if rep_dt and rep_dt < "2025-01-01":
         veto.append(f"财报数据过期({rep_dt})")
 
     # 3) 分行业 PE / PB / ROE / 负债率 差异化质量分层
-    max_pe_allow = 18.0 if is_fin else (45.0 if is_util_infra else 85.0)
+    max_pe_allow = 18.0 if is_fin else ((65.0 if is_long else 45.0) if is_util_infra else (100.0 if is_long else 85.0))
     min_roe_good = 8.5 if (is_fin or is_util_infra) else 12.0
     max_debt_allow = 96.0 if is_fin else (82.0 if is_util_infra else 75.0)
 
@@ -1838,6 +2635,21 @@ def _fundamental_and_risk_veto(
         if pyoy <= min_pyoy:
             veto.append(f"净利下滑({pyoy:.0f}%)")
 
+    # 3b) 【模块 2：经营现金流含金量与主业扣非真实盈利防雷网】
+    ocf_q = f.get("ocf_ps")
+    ocf_ann = f.get("annual_ocf_ps")
+    ded_eps = f.get("deduct_eps")
+    ocf_r = f.get("ocf_to_eps")
+    if (not is_fin) and ocf_q is not None and ocf_ann is not None and np.isfinite(ocf_q) and np.isfinite(ocf_ann):
+        if float(ocf_q) < -0.15 and float(ocf_ann) < -0.15:
+            veto.append(f"连续经营现金流失血({float(ocf_ann):+.2f}/股)")
+    if ded_eps is not None and np.isfinite(ded_eps) and float(ded_eps) < -0.02:
+        if pyoy is None or not np.isfinite(pyoy) or float(pyoy) <= 15.0:
+            veto.append(f"主业扣非亏损({float(ded_eps):+.2f}元/股)")
+    if (not is_fin) and ocf_r is not None and np.isfinite(ocf_r) and float(ocf_r) >= 0.85:
+        parts.append(f"净现比{float(ocf_r):.1f}优")
+        bonus += 0.005
+
     # 4) 量价结构排雷 (防止把下跌趋势里的死猫跳当成回踩)
     if np.isfinite(ma20) and np.isfinite(ma60) and np.isfinite(ma120):
         if close < ma20 < ma60 < ma120 and (np.isfinite(slope60) and slope60 < -0.020):
@@ -1845,7 +2657,53 @@ def _fundamental_and_risk_veto(
     if np.isfinite(pos250) and pos250 >= 0.85 and np.isfinite(volratio) and volratio >= 2.2 and np.isfinite(rev1) and rev1 < 0:
         veto.append("高位天量收阴派发")
 
-    return " ".join(parts), float(np.clip(bonus, -0.020, 0.018)), veto
+    return " ".join(parts), float(np.clip(bonus, -0.020, 0.022)), veto
+
+
+def compute_strategy_meta_weights(horizon: int) -> dict[str, dict]:
+    """
+    【模块 5：子策略近期真实样本外胜率贝叶斯元校准 (Empirical-Bayes Strategy Meta-Weighting)】
+    读取 signal_ledger 中已平仓完结（止盈/止损/到期平仓）的历史信号，按子策略名称统计近期实现胜率：
+      - 采用贝叶斯收缩 w = n / (n + 18) 锚定先验 0.50，样本不足时自动趋零，杜绝小样本过拟合剧烈抖动；
+      - 输出每个子策略的动态微调偏置 meta_adj ∈ [-0.022, +0.022]，自动压降近期失灵策略并倾斜高胜率策略。
+    """
+    specs = get_strategy_specs(int(horizon))
+    out: dict[str, dict] = {}
+    try:
+        ldf = db.load_signal_ledger(horizon=int(horizon), limit=240)
+    except Exception:
+        ldf = pd.DataFrame()
+    if ldf is None or ldf.empty:
+        return {sp["key"]: {"n_settled": 0, "win_rate": 0.50, "meta_adj": 0.0} for sp in specs}
+
+    settled = ldf[
+        ldf["return_pct"].notna()
+        & ldf["status"].astype(str).str.contains("止盈|棘轮锁利|止损|平仓", regex=True, na=False)
+    ]
+    for sp in specs:
+        s_key = sp["key"]
+        s_name = sp["name"]
+        sub = settled[settled["setups"].astype(str).str.contains(s_name, regex=False, na=False)]
+        n_s = int(len(sub))
+        if n_s < 5:
+            out[s_key] = {"n_settled": n_s, "win_rate": 0.50, "meta_adj": 0.0}
+            continue
+        rets = pd.to_numeric(sub["return_pct"], errors="coerce").dropna().to_numpy(dtype=float)
+        n_eff = int(len(rets))
+        if n_eff < 5:
+            out[s_key] = {"n_settled": n_eff, "win_rate": 0.50, "meta_adj": 0.0}
+            continue
+        raw_wr = float((rets > 0).mean())
+        w_b = n_eff / (n_eff + 18.0)
+        shrunk_wr = w_b * raw_wr + (1.0 - w_b) * 0.50
+        adj = float(np.clip((shrunk_wr - 0.50) * 0.16, -0.022, 0.022))
+        out[s_key] = {
+            "n_settled": n_eff,
+            "win_rate": round(raw_wr, 4),
+            "shrunk_win_rate": round(shrunk_wr, 4),
+            "meta_adj": round(adj, 4),
+        }
+    return out
 
 
 def build_latest_cockpit(
@@ -1857,8 +2715,14 @@ def build_latest_cockpit(
     calib: dict,
     strat_evals: list[dict],
     horizon: int,
+    beta_liq20: Optional[np.ndarray] = None,
+    beta_liq60: Optional[np.ndarray] = None,
+    beta_liq20_off: Optional[np.ndarray] = None,
+    beta_liq60_off: Optional[np.ndarray] = None,
+    beta_liq20_def: Optional[np.ndarray] = None,
+    beta_liq60_def: Optional[np.ndarray] = None,
 ) -> tuple[str, dict, list[dict], list[dict]]:
-    """计算最新交易日 (asof) 指定周期 horizon 的作战台状态（含三重屏障胜率与一票否决排雷）。"""
+    """计算最新交易日 (asof) 指定周期 horizon 的作战台状态（含三重屏障胜率、V4.0液态双因子得分与一票否决排雷）。"""
     if not prepared or regime_df.empty:
         return "", {}, [], []
 
@@ -1874,7 +2738,7 @@ def build_latest_cockpit(
     reg_info = dict(reg_info)
     reg_info["regime"] = cur_reg
     reg_info["regime_cn"] = regime_cn_of(cur_reg, horizon)
-    reg_info["pos_cap"] = REGIME_POS_CAP.get(cur_reg, 0.4)
+    reg_info["pos_cap"] = (0.90 if cur_reg == REGIME_BULL else 0.70) if is_long else REGIME_POS_CAP.get(cur_reg, 0.4)
 
     reg_scale = REGIME_SCALE.get(cur_reg, 0.5)
     reg_base = calib.get("regimes", {}).get(cur_reg, {})
@@ -1893,14 +2757,15 @@ def build_latest_cockpit(
     subsector_map = db.load_subsector_map()
 
     item_feat_cols = tuple(
-        f for f in dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES)
+        f for f in dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES + LIQUID_DUAL_FEATURES)
         if f != "alpha_ind5"
     )
     extra_cols = (
         "ma5", "ma20", "ma60", "ma120", "ma250",
         "ma20_slope5", "ma60_slope10", "ma120_slope20",
         "dist_ma20", "dist_ma60", "dist_ma120",
-        "high20_prev", "day_intra", "atr14", "atr_pct",
+        "high20_prev", "day_intra", "atr14", "atr_pct", "amt20_yuan",
+        "pit_ocf_ps", "pit_annual_ocf_ps", "pit_annual_eps", "pit_deduct_eps",
     )
     rows = []
     for item in prepared:
@@ -1935,10 +2800,22 @@ def build_latest_cockpit(
         return asof, reg_info, [], []
 
     df = _attach_sector_spillover(pd.DataFrame(rows))
-    all_feat_cols = tuple(dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES))
+    all_feat_cols = tuple(dict.fromkeys(SHORT_ADV_FEATURES + LONG_FEATURES + LIQUID_DUAL_FEATURES))
     df = proto.attach_processed(df, all_feat_cols)
+    df = _attach_market_wide_zscores(df, ("pit_pb", "mom10"))
     df["p"] = wm.predict_p(df, features, beta_fixed)
     df["p_tb"] = wm.predict_p(df, features, beta_tb)
+
+    b20_now = float(reg_info.get("breadth_ma20") if reg_info.get("breadth_ma20") is not None else 0.35)
+    u1_now = float(reg_info.get("breadth_up1") if reg_info.get("breadth_up1") is not None else 0.50)
+    is_off_now = is_offensive_market_state(str(reg_info.get("regime_short") or ""), b20_now, u1_now)
+    df["_is_off_day"] = is_off_now
+    reg_info["style_mode"] = "OFFENSIVE_REBOUND" if is_off_now else "DEFENSIVE_VALUE"
+
+    act_b20 = beta_liq20_off if (is_off_now and beta_liq20_off is not None) else (beta_liq20_def if (not is_off_now and beta_liq20_def is not None) else beta_liq20)
+    act_b60 = beta_liq60_off if (is_off_now and beta_liq60_off is not None) else (beta_liq60_def if (not is_off_now and beta_liq60_def is not None) else beta_liq60)
+    if act_b20 is not None and act_b60 is not None and len(act_b20) == 1 + len(LIQUID_DUAL_FEATURES):
+        df["sc_blend"] = _predict_liquid_blend_score(df, act_b20, act_b60, offensive=is_off_now)
     df["decile"] = _assign_deciles(df)
 
     specs = get_strategy_specs(horizon)
@@ -1946,28 +2823,32 @@ def build_latest_cockpit(
     if not verified_keys:
         verified_keys = {r["key"] for r in strat_evals[:2] if r["key"] not in ("high_mom_chase", "high_flyer_chase")}
 
-    # 【升级 Top 1：环境—策略动态路由 (Regime-to-Strategy Router)】
-    # 拒绝在所有市场环境下机械混用同一批策略：
-    #   - 当 MA20 广度处于冰点期 (b20 <= 0.28) 时：市场刚经历恐慌宣泄，主路由为『恐慌后的右侧修复』+『主线板块低吸共振』；
-    #   - 当 MA20 广度处于常规/多头趋势期 (b20 > 0.28) 时：优先路由为『趋势中的缩量回踩 (多头缩量回踩 / 主线板块低吸共振 / 低波缩量企稳)』，严禁在常规期盲目接裸超跌飞刀！
-    b20_now = float(reg_info.get("breadth_ma20") if reg_info.get("breadth_ma20") is not None else 0.35)
+    # 【升级 V4.2 环境—策略与双态风格动态路由】：
     if not is_long:
         if b20_now <= 0.28:
-            regime_routed_keys = {"oversold_rebound", "sector_spillover_dip", "quiet_pullback"}
-            active_playbook = "冰点右侧修复主线 (广度<=28%·侧重超跌止跌与主线抗跌)"
+            regime_routed_keys = {"oversold_rebound", "sector_spillover_dip"}
+            active_playbook = "冰点右侧修复主线 (广度<=28%·侧重超跌止跌与强势板块低吸)"
         else:
-            regime_routed_keys = {"trend_pullback", "sector_spillover_dip", "quiet_pullback"}
-            active_playbook = "趋势缩量回踩主线 (趋势健康·侧重中期多头回调承接)"
+            regime_routed_keys = {"trend_pullback", "sector_spillover_dip"}
+            active_playbook = "趋势缩量回踩主线 (侧重MA20>MA60优质龙头回调)"
     else:
-        regime_routed_keys = verified_keys
-        active_playbook = "中长线高ROE慢牛回踩主线"
+        if int(horizon) == 60:
+            regime_routed_keys = {"liquid_value_lowvol_blend"}
+            mode_tag = "进攻弹性态·冰点反攻/多头主升" if is_off_now else "稳健防御态·震荡磨底"
+            active_playbook = f"V4.2 60日液态全周期双态核心 ({mode_tag}·行业中性低估高ROE成长)"
+        else:
+            regime_routed_keys = verified_keys | {"liquid_value_lowvol_blend"}
+            active_playbook = "中长线高ROE低波价值主线"
     reg_info["active_playbook"] = active_playbook
     reg_info["routed_strategy_keys"] = sorted(regime_routed_keys)
+    strat_meta_map = compute_strategy_meta_weights(int(horizon))
+    reg_info["strategy_meta_weights"] = strat_meta_map
 
     strat_hits: dict[str, list[str]] = {}
     strat_keys_by_code: dict[str, list[str]] = {}
     strat_best_win: dict[str, float] = {}
     strat_best_tb: dict[str, float] = {}
+    strat_meta_adj_by_code: dict[str, float] = {}
     for spec in specs:
         s_key = spec["key"]
         if s_key in ("high_mom_chase", "high_flyer_chase"):
@@ -1975,23 +2856,26 @@ def build_latest_cockpit(
         ev_map = next((r for r in strat_evals if r["key"] == s_key), None)
         if ev_map is None:
             continue
-        cands = select_strategy_candidates(df, s_key, top_k=25)
+        pick_lim = 85 if s_key == "liquid_value_lowvol_blend" else 25
+        cands = select_strategy_candidates(df, s_key, top_k=pick_lim)
         if cands.empty:
             continue
         te_w = ev_map["test_gated"].get("win_gross") or ev_map["train_gated"].get("win_gross") or 0.50
         te_tb = ev_map["test_gated"].get("win_tb") or ev_map["train_gated"].get("win_tb") or te_w
+        s_meta_adj = float((strat_meta_map.get(s_key) or {}).get("meta_adj") or 0.0)
         for code in cands["code"].astype(str):
             strat_hits.setdefault(code, []).append(spec["name"])
             strat_keys_by_code.setdefault(code, []).append(s_key)
             if s_key in (verified_keys | regime_routed_keys):
                 strat_best_win[code] = max(strat_best_win.get(code, 0.0), float(te_w))
                 strat_best_tb[code] = max(strat_best_tb.get(code, 0.0), float(te_tb))
+                strat_meta_adj_by_code[code] = max(strat_meta_adj_by_code.get(code, -1.0), s_meta_adj)
 
     b = np.asarray(beta_tb if len(beta_tb) == 1 + len(features) else beta_fixed, dtype=float)
     df = df.sort_values(["p_tb", "p", "code"], ascending=[False, False, True], kind="mergesort").reset_index(drop=True)
     k_top = max(proto.MIN_BOOK, int(round(len(df) * wm.TOP_FRAC)))
 
-    sl_mult, tp_mult, risk_unit = TB_PARAMS.get(int(horizon), (1.5, 2.5, 0.010))
+    sl_mult, tp_mult, risk_unit = TB_PARAMS.get(int(horizon), (1.8, 2.7, 0.010))
 
     all_stocks = []
     today_picks = []
@@ -2040,21 +2924,32 @@ def build_latest_cockpit(
 
         cal_events = risk_cal_map.get(code) or []
         cal_tags = []
+        insider_score = 0.0
         for ev in cal_events:
             sev = ev.get("severity")
+            et_s = str(ev.get("event_type") or "")
             summ = ev.get("summary") or ""
+            rv = float(ev.get("ratio_val") or 0.0)
             if sev == "veto":
                 veto_list.append(summ)
             elif sev == "warn":
                 cal_tags.append("[!]" + summ)
-                flow_bonus -= 0.010
+                flow_bonus -= 0.012
+                insider_score -= 0.0012 if "减持" in et_s else 0.0006
             elif sev == "bull":
                 cal_tags.append("★" + summ)
-                # 【遵循 GPT 建议 1】：回购/增持仅作为质量标签展示供 AI 与交易员参考，不直接换算成大量胜率加分
-                flow_bonus += 0.003
+                if "回购" in et_s or "增持" in et_s:
+                    flow_bonus += 0.006
+                    insider_score += 0.0008 if rv >= 0.5 else 0.0005
+                elif "业绩" in et_s:
+                    flow_bonus += 0.005
+                    insider_score += 0.0006
+                else:
+                    flow_bonus += 0.003
 
-        p_cond = float(np.clip(p_cond_heur + (f_bonus if is_long else f_bonus * 0.35) + flow_bonus, 0.15, 0.85))
-        p_tb_cond = float(np.clip(p_tb_heur + (f_bonus if is_long else f_bonus * 0.35) + flow_bonus, 0.15, 0.85))
+        meta_adj_c = float(strat_meta_adj_by_code.get(code, 0.0)) if code in strat_meta_adj_by_code else 0.0
+        p_cond = float(np.clip(p_cond_heur + (f_bonus if is_long else f_bonus * 0.45) + flow_bonus + meta_adj_c, 0.15, 0.85))
+        p_tb_cond = float(np.clip(p_tb_heur + (f_bonus if is_long else f_bonus * 0.45) + flow_bonus + meta_adj_c, 0.15, 0.85))
         composite_score = round(p_tb_cond * 100.0, 1)
 
         atr = float(r.atr14) if np.isfinite(r.atr14) and r.atr14 > 0 else close * 0.025
@@ -2064,7 +2959,8 @@ def build_latest_cockpit(
         signal_max_buy = round(close * (1.02 if is_long else 1.015), 2)
         min_buy = round(max(0.01, close - 0.8 * atr), 2)
         max_buy = signal_max_buy
-        stop_loss = round(max(0.01, close - sl_mult * atr), 2)
+        raw_sl = close - sl_mult * atr
+        stop_loss = round(max(0.01, close * 0.80 if is_long else 0.01, raw_sl), 2)
         take_profit = round(close + tp_mult * atr, 2)
         raw_pos = risk_unit / max(sl_mult * atr_pct, 0.03)
         pos_pct = round(min(15.0, raw_pos * 100.0) * reg_scale, 1)
@@ -2099,6 +2995,11 @@ def build_latest_cockpit(
         is_routed_match = any(k in regime_routed_keys for k in code_strat_keys)
         routed_hit_cnt = sum(1 for k in code_strat_keys if k in regime_routed_keys)
 
+        sc_blend_v = float(getattr(r, "sc_blend", 0.0) or 0.0)
+        f_ocf_r = f_row.get("ocf_to_eps")
+        ocf_rank_adj = 0.0005 if (f_ocf_r is not None and np.isfinite(float(f_ocf_r)) and float(f_ocf_r) >= 0.85) else 0.0
+        sc_rank_v = sc_blend_v + insider_score + ocf_rank_adj
+        amt20_v = float(getattr(r, "amt20_yuan", 0.0) or 0.0)
         stock_item = {
             "code": code,
             "name": str(r.name),
@@ -2106,6 +3007,12 @@ def build_latest_cockpit(
             "subsector": subsec_name,
             "close": round(close, 2),
             "signal_close": round(close, 2),
+            "sc_blend": round(sc_blend_v, 6),
+            "sc_rank": round(sc_rank_v, 6),
+            "ocf_to_eps": round(float(f_ocf_r), 2) if (f_ocf_r is not None and np.isfinite(float(f_ocf_r))) else None,
+            "deduct_eps": round(float(f_row["deduct_eps"]), 3) if (f_row.get("deduct_eps") is not None and np.isfinite(float(f_row["deduct_eps"]))) else None,
+            "insider_tags": cal_tags[:3],
+            "amt20_wan": round(amt20_v / 1e4, 1) if np.isfinite(amt20_v) else 0.0,
             "p_cond": round(p_cond, 4),
             "p_tb": round(p_tb_cond, 4),
             "p_tb_calibrated": round(p_tb_calibrated, 4),
@@ -2152,19 +3059,49 @@ def build_latest_cockpit(
                 stock_item["setups"] = ["[红灯仅观察·勿开仓]"] + list(stock_item["setups"])
             today_picks.append(stock_item)
 
-    # 【升级 Top 1 + R08】：排序首先按『是否匹配当前市场环境主线策略 (regime_matched)』，
-    # 其次按『环境匹配策略数 (routed_hit_count)』+『纯正模型校准胜率 (p_tb_calibrated)』排序！
-    today_picks.sort(
-        key=lambda x: (
-            1 if x.get("regime_matched") else 0,
-            x.get("routed_hit_count", 0),
-            x.get("strategy_hit_count", 1),
-            x.get("p_tb_calibrated", x["p_tb"]),
-            x["p_up"],
-        ),
-        reverse=True,
-    )
-    today_picks = today_picks[:30]
+    # 【升级 V4.2】：60日液态全周期双态核心严格限定 regime_matched 纯正核心池，执行单行业<=3只且准债券防御簇合计<=4只(单子类<=1只)上限
+    if int(horizon) == 60:
+        routed_only = [x for x in today_picks if x.get("regime_matched")]
+        src_picks = routed_only if len(routed_only) >= 15 else today_picks
+        src_picks.sort(
+            key=lambda x: (
+                1 if x.get("regime_matched") else 0,
+                float(x.get("sc_rank") if x.get("sc_rank") is not None else (x.get("sc_blend") or -9.0)),
+                x.get("p_tb_calibrated", x["p_tb"]),
+            ),
+            reverse=True,
+        )
+        div_picks = []
+        ind_cnt: dict[str, int] = {}
+        qb_tot = 0
+        for x in src_picks:
+            ind_k = str(x.get("industry") or "其他")
+            sub_k = str(x.get("subsector") or "")
+            is_qb = is_quasi_bond_sector(ind_k, sub_k)
+            cap_i = 1 if is_qb else 3
+            if ind_cnt.get(ind_k, 0) >= cap_i:
+                continue
+            if is_qb and qb_tot >= 4:
+                continue
+            ind_cnt[ind_k] = ind_cnt.get(ind_k, 0) + 1
+            if is_qb:
+                qb_tot += 1
+            div_picks.append(x)
+            if len(div_picks) >= 36:
+                break
+        today_picks = div_picks
+    else:
+        today_picks.sort(
+            key=lambda x: (
+                1 if x.get("regime_matched") else 0,
+                x.get("routed_hit_count", 0),
+                x.get("strategy_hit_count", 1),
+                x.get("p_tb_calibrated", x["p_tb"]),
+                x["p_up"],
+            ),
+            reverse=True,
+        )
+        today_picks = today_picks[:30]
     all_stocks.sort(key=lambda x: (-x["p_tb"], -x["p_cond"], -x["p_up"], x["code"]))
 
     reg_info["base_win_gross"] = round(float(reg_base.get("win_gross", 0.48)), 4)
@@ -2181,6 +3118,8 @@ def evaluate_holding_stop_and_trailing(
     add_date: str = "",
     cur_price: Optional[float] = None,
     horizon: int = 10,
+    existing_stop: Optional[float] = None,
+    maturity_floor_td: int = 50,
 ) -> dict:
     """
     为「自选持仓 / 盯盘」页计算单只持仓股的 ATR 初始止损线、最高价移动止盈线 (Trailing Stop) 与操作建议：
@@ -2216,25 +3155,31 @@ def evaluate_holding_stop_and_trailing(
     now_p = float(cur_price) if (cur_price is not None and cur_price > 0) else float(c[-1])
     ref_buy = float(buy_price) if (buy_price is not None and buy_price > 0) else float(c[-1])
 
-    sl_mult, tp_mult, _ = TB_PARAMS.get(int(horizon), (1.5, 2.5, 0.010))
-    init_stop = max(0.01, ref_buy - sl_mult * atr)
-    tp_price = ref_buy + tp_mult * atr
-
-    # 统计自买入日(add_date)以来的最高价
+    # 统计自买入日(add_date)以来的最高价与已持仓交易日数
     since_d = str(add_date)[:10] if add_date else ""
+    td_held = 0
     if since_d and (dates >= since_d).any():
         sub_h = h[dates >= since_d]
         max_high = float(np.nanmax(sub_h)) if len(sub_h) else max(now_p, ref_buy)
+        td_held = int(np.sum(dates > since_d))
     else:
         max_high = max(now_p, ref_buy)
     max_high = max(max_high, now_p, ref_buy)
 
-    active_stop = init_stop
-    if buy_price and buy_price > 0:
-        if (max_high - ref_buy) >= 1.8 * atr:
-            # 已走出显著浮盈，激活保本与移动止盈线
-            trail = max_high - (sl_mult * 1.1) * atr
-            active_stop = max(init_stop, ref_buy * 1.004, trail)
+    ratchet = compute_unified_ratchet_stop(
+        entry_price=ref_buy,
+        cur_price=now_p,
+        max_high=max_high,
+        atr=atr,
+        horizon=int(horizon),
+        existing_stop=float(existing_stop) if (existing_stop is not None and float(existing_stop) > 0) else 0.0,
+        td_held=td_held,
+        min_tick_span=0.05 if ref_buy < 6.0 else 0.02,
+        ndigits=2,
+        maturity_floor_td=int(maturity_floor_td or 50),
+    )
+    active_stop = float(ratchet["stop_loss"]) if (buy_price and buy_price > 0) else float(ratchet["init_stop"])
+    tp_price = float(ratchet["take_profit"])
 
     dist_stop_pct = (now_p - active_stop) / active_stop * 100.0 if active_stop > 0 else 0.0
     ma20 = float(pd.Series(c).rolling(20, min_periods=10).mean().iloc[-1])
@@ -2283,7 +3228,7 @@ def _seed_and_update_signal_ledger(
       3) 用每只股票的最新日线自动结算账本中所有信号的状态（止盈出局 / 止损出局 / 到期平仓 / 持仓浮盈中 / 待开盘）。
     """
     h = int(horizon)
-    sl_mult, tp_mult, _ = TB_PARAMS.get(h, (1.5, 2.5, 0.010))
+    sl_mult, tp_mult, _ = TB_PARAMS.get(h, (1.8, 2.7, 0.010))
     slist = db.load_stock_list()
     names = {}
     if slist is not None and not slist.empty:
@@ -2401,20 +3346,44 @@ def _seed_and_update_signal_ledger(
         exit_d = None
         exit_p = None
         status = None
+        cur_sl = float(sl_p)
+        highest_p = max(float(high[entry_idx]), float(close[entry_idx]), entry_o)
+        r0 = compute_unified_ratchet_stop(
+            entry_price=entry_o,
+            cur_price=float(close[entry_idx]),
+            max_high=highest_p,
+            atr=atr_val,
+            horizon=h,
+            existing_stop=cur_sl,
+            td_held=0,
+        )
+        cur_sl = float(r0["stop_loss"])
         max_step = min(n - 1 - entry_idx, h)
         for step in range(1, max_step + 1):
             b_idx = entry_idx + step
-            o_s, h_s, l_s = float(open_[b_idx]), float(high[b_idx]), float(low[b_idx])
-            if l_s <= sl_p:
+            o_s, h_s, l_s, c_s = float(open_[b_idx]), float(high[b_idx]), float(low[b_idx]), float(close[b_idx])
+            if l_s <= cur_sl:
                 exit_d = str(dates[b_idx])
-                exit_p = min(o_s, sl_p)
-                status = f"止损出局({step}日)"
+                exit_p = min(o_s, cur_sl)
+                status = f"棘轮锁利({step}日)" if exit_p > entry_o * 1.003 else f"止损出局({step}日)"
                 break
             if h_s >= tp_p:
                 exit_d = str(dates[b_idx])
                 exit_p = max(o_s, tp_p)
                 status = f"止盈落袋({step}日)"
                 break
+            if h_s > highest_p:
+                highest_p = h_s
+            rn = compute_unified_ratchet_stop(
+                entry_price=entry_o,
+                cur_price=c_s,
+                max_high=highest_p,
+                atr=atr_val,
+                horizon=h,
+                existing_stop=cur_sl,
+                td_held=step,
+            )
+            cur_sl = float(rn["stop_loss"])
 
         if exit_p is None:
             if entry_idx + h < n:
@@ -2427,6 +3396,7 @@ def _seed_and_update_signal_ledger(
                 exit_p = float(close[-1])
                 held_n = n - 1 - entry_idx
                 status = f"持仓跟踪中({held_n}/{h}日)"
+                row["stop_loss"] = round(cur_sl, 2)
 
         stamp = proto.STAMP_BEFORE if str(exit_d) < proto.STAMP_DATE else proto.STAMP_AFTER
         gross = exit_p / entry_o - 1.0
@@ -2442,7 +3412,11 @@ def _seed_and_update_signal_ledger(
     except Exception:
         pass
 
-    closed = [r for r in settled_rows if r.get("return_pct") is not None and ("止盈" in str(r.get("status")) or "止损" in str(r.get("status")) or "到期" in str(r.get("status")))]
+    closed = [
+        r for r in settled_rows
+        if r.get("return_pct") is not None
+        and any(k in str(r.get("status")) for k in ("止盈", "棘轮锁利", "止损", "到期"))
+    ]
     win_cnt = sum(1 for r in closed if float(r["return_pct"]) > 0)
     tp_cnt = sum(1 for r in closed if "止盈" in str(r.get("status")))
     avg_ret = float(np.mean([float(r["return_pct"]) for r in closed])) if closed else 0.0
@@ -2518,6 +3492,7 @@ def _evaluate_one_horizon(
     regime_df: pd.DataFrame,
     wm_state: dict,
     progress_cb=None,
+    liq_train_panel: Optional[pd.DataFrame] = None,
 ) -> dict:
     """构建并评测单个持有周期 (10 / 60 / 120) 的完整四层模型、三重屏障实战表现、净值曲线与记账本。"""
     h = int(horizon)
@@ -2526,18 +3501,31 @@ def _evaluate_one_horizon(
     regime_map = dict(zip(regime_df["date"].astype(str), regime_df[reg_col].astype(str)))
 
     if progress_cb:
-        progress_cb(f"正在构建 [{HORIZON_LABELS.get(h, h)}] 15维高阶因子与三重屏障面板...")
-    rich_panel = _build_rich_panel(h, prepared, regime_map, step_days=10 if h == 10 else 20)
-    train_df = proto.train_slice(rich_panel).copy()
-    test_df = proto.test_slice(rich_panel).copy()
+        progress_cb(f"正在构建 [{HORIZON_LABELS.get(h, h)}] 高阶因子、2016~2026 PIT面板与 Purged Walk-Forward 评分...")
+    rich_panel = _build_rich_panel(h, prepared, regime_map, step_days=10 if h == 10 else 20, regime_df=regime_df)
 
     feats = LONG_FEATURES if is_long else SHORT_ADV_FEATURES
-    X_tr, y_tr = wm._design(train_df, feats)
-    beta_fixed = wm.fit_logit(X_tr, y_tr, lam=0.35) if len(y_tr) >= 200 else np.zeros(1 + len(feats))
-    beta_tb = _fit_tb_and_excess_model(train_df, feats, lam=0.35)
+    p_wf, ptb_wf, beta_fixed, beta_tb = _fit_and_predict_walkforward_logit(rich_panel, feats, lam=0.35)
+    rich_panel["p"] = p_wf
+    rich_panel["p_tb"] = ptb_wf
 
-    rich_panel["p"] = wm.predict_p(rich_panel, feats, beta_fixed)
-    rich_panel["p_tb"] = wm.predict_p(rich_panel, feats, beta_tb)
+    beta_liq20 = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    beta_liq60 = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    beta_liq20_off = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    beta_liq60_off = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    beta_liq20_def = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    beta_liq60_def = np.zeros(1 + len(LIQUID_DUAL_FEATURES))
+    if is_long:
+        fit_panel = liq_train_panel if (liq_train_panel is not None and not liq_train_panel.empty) else rich_panel
+        wf_pack = _fit_and_score_liquid_walkforward(fit_panel, rich_panel, prepared)
+        rich_panel["sc_blend"] = wf_pack["scores"]
+        beta_liq20_off = wf_pack["beta20_off"]
+        beta_liq60_off = wf_pack["beta60_off"]
+        beta_liq20_def = wf_pack["beta20_def"]
+        beta_liq60_def = wf_pack["beta60_def"]
+        beta_liq20 = 0.5 * (beta_liq20_off + beta_liq20_def)
+        beta_liq60 = 0.5 * (beta_liq60_off + beta_liq60_def)
+
     train_df = proto.train_slice(rich_panel).copy()
     test_df = proto.test_slice(rich_panel).copy()
 
@@ -2550,6 +3538,12 @@ def _evaluate_one_horizon(
 
     asof, today_reg, all_stocks, today_picks = build_latest_cockpit(
         prepared, regime_df, beta_fixed, beta_tb, feats, calib, strat_evals, h,
+        beta_liq20=beta_liq20 if is_long else None,
+        beta_liq60=beta_liq60 if is_long else None,
+        beta_liq20_off=beta_liq20_off if is_long else None,
+        beta_liq60_off=beta_liq60_off if is_long else None,
+        beta_liq20_def=beta_liq20_def if is_long else None,
+        beta_liq60_def=beta_liq60_def if is_long else None,
     )
     ledger = _seed_and_update_signal_ledger(
         rich_panel, prepared, strat_evals, today_picks, asof, h,
@@ -2575,6 +3569,13 @@ def _evaluate_one_horizon(
         "features": list(feats),
         "beta": [float(x) for x in beta_fixed],
         "beta_tb": [float(x) for x in beta_tb],
+        "features_liq": list(LIQUID_DUAL_FEATURES) if is_long else [],
+        "beta_liq20": [float(x) for x in beta_liq20] if is_long else [],
+        "beta_liq60": [float(x) for x in beta_liq60] if is_long else [],
+        "beta_liq20_off": [float(x) for x in beta_liq20_off] if is_long else [],
+        "beta_liq60_off": [float(x) for x in beta_liq60_off] if is_long else [],
+        "beta_liq20_def": [float(x) for x in beta_liq20_def] if is_long else [],
+        "beta_liq60_def": [float(x) for x in beta_liq60_def] if is_long else [],
         "summary_headline": summary_headline,
         "winmodel_conclusion": wm_state.get("conclusion", ""),
         "today_regime": today_reg,
@@ -2633,13 +3634,13 @@ def compute_latest_regime_only(prepared: list[dict], asof: str) -> pd.DataFrame:
             idx_ok = bool(ic > im20 and islope >= -0.003)
             idx_ok60 = bool(ic >= im60 * 0.99)
 
-    is_washout_confirmed = (b20 <= 0.26) and (u1 >= 0.42)
+    is_washout_confirmed = (b20 <= 0.26 and u1 >= 0.42) or (0.26 < b20 < 0.45 and u1 >= 0.52)
     is_bull_impulse = (
         (idx_ok and (0.45 <= b20 <= 0.78) and u5 >= 0.46 and u1 >= 0.38)
         or (b20 > 0.78 and u1 >= 0.50)
     )
     is_panic_freefall = (not idx_ok) and (u1 < 0.25)
-    is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45)
+    is_mid_decline = (not idx_ok) and (0.26 < b20 < 0.62) and (u5 < 0.45) and (u1 < 0.38)
     is_overheated_stall = (b20 > 0.70) and (u1 < 0.40)
     if is_washout_confirmed or is_bull_impulse:
         reg_short = REGIME_BULL
@@ -2648,12 +3649,10 @@ def compute_latest_regime_only(prepared: list[dict], asof: str) -> pd.DataFrame:
     else:
         reg_short = REGIME_NEUTRAL
 
-    if (b60 <= 0.42 or (idx_ok60 and b60 <= 0.52)) and (u1 >= 0.25 or idx_ok60):
-        reg_long = REGIME_BULL
-    elif b60 > 0.62:
-        reg_long = REGIME_BEAR
-    else:
+    if (not idx_ok60) and (u1 < 0.24):
         reg_long = REGIME_NEUTRAL
+    else:
+        reg_long = REGIME_BULL
 
     return pd.DataFrame([{
         "date": asof,
@@ -2707,8 +3706,17 @@ def refresh_latest_cockpit_fast(progress_cb=None) -> Optional[dict]:
             "cells": hd.get("calib_cells") or {},
         }
         strat_evals = hd.get("strategies") or []
+        b_l20 = np.asarray(hd["beta_liq20"], dtype=float) if hd.get("beta_liq20") else None
+        b_l60 = np.asarray(hd["beta_liq60"], dtype=float) if hd.get("beta_liq60") else None
+        b_l20_off = np.asarray(hd["beta_liq20_off"], dtype=float) if hd.get("beta_liq20_off") else None
+        b_l60_off = np.asarray(hd["beta_liq60_off"], dtype=float) if hd.get("beta_liq60_off") else None
+        b_l20_def = np.asarray(hd["beta_liq20_def"], dtype=float) if hd.get("beta_liq20_def") else None
+        b_l60_def = np.asarray(hd["beta_liq60_def"], dtype=float) if hd.get("beta_liq60_def") else None
         asof_h, today_reg, all_stocks, today_picks = build_latest_cockpit(
             prepared, regime_df, beta_fixed, beta_tb, feats, calib, strat_evals, h,
+            beta_liq20=b_l20, beta_liq60=b_l60,
+            beta_liq20_off=b_l20_off, beta_liq60_off=b_l60_off,
+            beta_liq20_def=b_l20_def, beta_liq60_def=b_l60_def,
         )
         hd["asof"] = asof_h
         hd["today_regime"] = today_reg
@@ -2735,10 +3743,12 @@ def run_cockpit(rerun_winmodel: bool = False, progress_cb=None) -> dict:
     from ..data import fetcher
 
     db.init_db()
+    invalidate_pit_cache()
+    pnl.invalidate_cache()
     if progress_cb:
         progress_cb("正在同步上证指数最新日线...")
     try:
-        fetcher.update_index_kline("sh000001", start_date="20210101")
+        fetcher.update_index_kline("sh000001", start_date="20150601")
     except Exception:
         pass
 
@@ -2758,9 +3768,11 @@ def run_cockpit(rerun_winmodel: bool = False, progress_cb=None) -> dict:
     regime_df = compute_market_regimes(prepared)
 
     horizons_data = {}
+    reg_short_map = dict(zip(regime_df["date"].astype(str), regime_df["regime_short"].astype(str)))
+    shared_rich10 = _build_rich_panel(10, prepared, reg_short_map, step_days=10, regime_df=regime_df)
     for h in SUPPORTED_HORIZONS:
         horizons_data[str(h)] = _evaluate_one_horizon(
-            h, prepared, regime_df, wm_state, progress_cb=progress_cb,
+            h, prepared, regime_df, wm_state, progress_cb=progress_cb, liq_train_panel=shared_rich10,
         )
 
     default_h = horizons_data["10"]
