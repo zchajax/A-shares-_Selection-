@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from research_p1_factors import build_or_load_matrix, compute_factors
+from research_p1_factors import build_or_load_matrix, compute_factors, FifoDividendTaxLedger, load_dividend_pit_events
 from research_p1_portfolio import run_daily_mtm_backtest
 from research_p1_val_refine import build_indneutral_score
 from research_p1_oos_unbox import eval_window, yearly_returns
@@ -38,6 +38,7 @@ def run_monthly_capped_mtm(
     base_slip_bps: float = 15.0,
     small_slip_bps: float = 20.0,
     comm_bps: float = 2.5,
+    enable_div_tax: bool = True,
 ) -> dict:
     """
     Production-grade Monthly-Stepped Low-Turnover Daily MTM Simulator:
@@ -45,6 +46,8 @@ def run_monthly_capped_mtm(
       - Hard exits (ST / PE<0 / raw_close<2) exit immediately; normal rank-decay exits
         (> buf_rank) are capped at `max_normal_swaps` per month (selling worst-ranked first),
         keeping annual two-way turnover <= ~1.7x/yr!
+      - When enable_div_tax=True, deducts exact FIFO A-share differential dividend withholding tax
+        upon every sell/trim/delisting (<=1M: 20%, 1M~1Y: 10%, >1Y: 0%; cash + bonus shares taxable).
     """
     dates = d["dates"]
     T, N = d["close"].shape
@@ -60,6 +63,10 @@ def run_monthly_capped_mtm(
     last_v = d["last_valid_idx"]
     is_delist = d["list_status"] == "D"
 
+    if enable_div_tax and ("div_tax_ratio" not in d):
+        load_dividend_pit_events(d)
+    div_ledger = FifoDividendTaxLedger(d.get("div_tax_ratio"), enabled=enable_div_tax)
+
     i_start = max(130, int(np.searchsorted(dates, start_date, side="left")))
     i_end = min(T - 1, int(np.searchsorted(dates, end_date, side="right")) - 1)
 
@@ -70,6 +77,7 @@ def run_monthly_capped_mtm(
     pending_buys: list[int] = []
     nav = np.full(i_end - i_start + 1, np.nan, dtype=np.float64)
     total_traded = 0.0
+    total_trade_cost = 0.0
     total_cost = 0.0
     delist_events: list[tuple[str, str, str]] = []
     exec_days = set(range(i_start, i_end + 1, rebal_days))
@@ -97,6 +105,9 @@ def run_monthly_capped_mtm(
         stamp = 0.0010 if d_str < "2023-08-28" else 0.0005
         comm = comm_bps / 10000.0
 
+        # Accrue ex-dividend taxable base using record-date close (`last_px` from t-1) BEFORE updating prices!
+        div_ledger.accrue_day(t, d_str, last_px)
+
         for ci in list(shares.keys()):
             if np.isfinite(close[t, ci]) and close[t, ci] > 0:
                 last_px[ci] = float(close[t, ci])
@@ -104,9 +115,11 @@ def run_monthly_capped_mtm(
                 liq_p = float(close[last_v[ci], ci]) * 0.90
                 gross_val = shares[ci] * liq_p
                 cost = gross_val * (comm + stamp + small_slip_bps / 10000.0)
-                cash += max(0.0, gross_val - cost)
+                div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                cash += gross_val - cost - div_tax
                 total_traded += gross_val
-                total_cost += cost
+                total_trade_cost += cost
+                total_cost += cost + div_tax
                 delist_events.append((d_str, d["codes"][ci], str(d["delist_dates"][ci])))
                 del shares[ci]
                 last_px.pop(ci, None)
@@ -175,9 +188,11 @@ def run_monthly_capped_mtm(
                 gross_val = shares[ci] * px
                 sr = _slip(t, ci)
                 cost = gross_val * (sr + comm + stamp)
-                cash += max(0.0, gross_val - cost)
+                div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                cash += gross_val - cost - div_tax
                 total_traded += gross_val
-                total_cost += cost
+                total_trade_cost += cost
+                total_cost += cost + div_tax
                 del shares[ci]
                 last_px.pop(ci, None)
                 pending_sells.discard(ci)
@@ -195,10 +210,13 @@ def run_monthly_capped_mtm(
                     sr = _slip(t, ci)
                     gross_buy = spend / (1.0 + sr + comm)
                     cost = spend - gross_buy
-                    shares[ci] = gross_buy / px
+                    bought_sh = gross_buy / px
+                    shares[ci] = bought_sh
+                    div_ledger.add_lot(ci, d_str, bought_sh)
                     last_px[ci] = px
                     cash -= spend
                     total_traded += gross_buy
+                    total_trade_cost += cost
                     total_cost += cost
                     pending_buys = [x for x in pending_buys if x != ci]
             if len(shares) >= n_hold:
@@ -215,22 +233,39 @@ def run_monthly_capped_mtm(
                     px = float(close[t, ci])
                     sr = _slip(t, ci)
                     cost = trim_gross * (sr + comm + stamp)
-                    shares[ci] -= trim_gross / px
-                    cash += max(0.0, trim_gross - cost)
+                    trim_sh = trim_gross / px
+                    div_tax = div_ledger.sell_fifo(ci, trim_sh, d_str, full_close=False)
+                    shares[ci] -= trim_sh
+                    cash += trim_gross - cost - div_tax
                     total_traded += trim_gross
-                    total_cost += cost
+                    total_trade_cost += cost
+                    total_cost += cost + div_tax
 
         nav[t - i_start] = cash + sum(shares[ci] * last_px.get(ci, 0.0) for ci in shares)
 
     nav = nav / nav[0]
     years = (len(nav) - 1) / 242.0
-    ann_turn = float((total_traded / max(years, 1e-6)) / float(np.mean(nav)))
-    ann_cost = float((total_cost / max(years, 1e-6)) / float(np.mean(nav))) * 100.0
+    mean_nav = float(np.mean(nav))
+    ann_turn = float((total_traded / max(years, 1e-6)) / mean_nav)
+    ann_trade_cost = float((total_trade_cost / max(years, 1e-6)) / mean_nav) * 100.0
+    ann_div_tax = float((div_ledger.total_div_tax / max(years, 1e-6)) / mean_nav) * 100.0
+    ann_cost = float((total_cost / max(years, 1e-6)) / mean_nav) * 100.0
+    base_tot = div_ledger.base_20_total + div_ledger.base_10_total + div_ledger.base_0_total
     return {
         "dates": dates[i_start:i_end + 1],
         "nav": nav,
         "ann_turn": ann_turn,
+        "ann_trade_cost": ann_trade_cost,
+        "ann_div_tax": ann_div_tax,
         "ann_cost": ann_cost,
+        "div_tax_breakdown": {
+            "base_20_pct": round(div_ledger.base_20_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "base_10_pct": round(div_ledger.base_10_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "base_0_pct": round(div_ledger.base_0_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "tax_20_share_pct": round(div_ledger.tax_20_total / div_ledger.total_div_tax * 100.0, 1) if div_ledger.total_div_tax > 0 else 0.0,
+            "tax_10_share_pct": round(div_ledger.tax_10_total / div_ledger.total_div_tax * 100.0, 1) if div_ledger.total_div_tax > 0 else 0.0,
+            "events_accrued": div_ledger.events_accrued,
+        },
         "delist_events": delist_events,
     }
 

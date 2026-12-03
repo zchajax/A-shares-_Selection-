@@ -177,9 +177,183 @@ def test_4_etf_adj_factor_preserved_on_intraday_upsert():
     print(f"[PASS] test_4_etf_adj_factor_preserved_on_intraday_upsert (510310 inherited adj_factor={chk[1]:.4f}, NOT 1.0)")
 
 
+def test_5_differential_dividend_tax_paper_broker():
+    """在临时隔离库验证 A 股股息红利差别化个税 (<=1M 20% / <=1Y 10% / >1Y 0%)、转增免税、分批 FIFO 与复式记账守恒。"""
+    # 1. Statutory calendar-month / year boundary checks
+    assert pb.calc_cn_dividend_tax_rate("2025-05-10", "2025-06-10") == 0.20
+    assert pb.calc_cn_dividend_tax_rate("2025-05-10", "2025-06-11") == 0.10
+    assert pb.calc_cn_dividend_tax_rate("2025-05-10", "2026-05-10") == 0.10
+    assert pb.calc_cn_dividend_tax_rate("2025-05-10", "2026-05-11") == 0.00
+    assert pb.calc_cn_dividend_tax_rate("2025-01-31", "2025-02-28") == 0.20
+    assert pb.calc_cn_dividend_tax_rate("2025-01-31", "2025-03-01") == 0.10
+    assert pb.calc_cn_dividend_tax_rate("2024-02-29", "2025-02-28") == 0.10
+    assert pb.calc_cn_dividend_tax_rate("2024-02-29", "2025-03-01") == 0.00
+
+    fd, tmp_db = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    orig_db_path = db.DB_PATH
+    try:
+        db.DB_PATH = tmp_db
+        db.init_db()
+        with db.get_conn() as conn:
+            pb._ensure_account_initialized(conn)
+            conn.execute(
+                "UPDATE paper_account SET init_capital=1000000.0, cash=900000.0, frozen_cash=0.0, realized_pnl=0.0, total_fee=0.0 WHERE id=1"
+            )
+            conn.execute(
+                """
+                INSERT INTO paper_positions
+                    (code, name, asset_type, total_qty, avail_qty, locked_today_qty, locked_date,
+                     avg_cost, last_price, stop_loss, take_profit, high_since_buy, entry_date,
+                     horizon, note, origin_tag, updated_at)
+                VALUES ('600519', '贵州茅台', 'STOCK', 1000, 1000, 0, '2025-06-01',
+                        100.0, 100.0, 0.0, 0.0, 100.0, '2025-06-01', 60, '', 'V5_CORE', '2025-06-01 10:00:00')
+                """
+            )
+            # Cash div 5.0/sh + Bonus 0.2/sh (taxable at 1 RMB par) + Capital transfer 0.3/sh (tax-exempt!)
+            fake_div = [{
+                "ts_code": "600519.SH", "end_date": "20241231", "div_proc": "实施",
+                "stk_div": 0.5, "stk_bo_rate": 0.2, "stk_co_rate": 0.3,
+                "cash_div_tax": 5.0, "ex_date": "20250620", "pay_date": "20250620",
+            }]
+            with patch.object(ts, "_ts_dicts", return_value=fake_div):
+                r_ca = ts.settle_paper_corporate_actions_ts(conn, asof_date="2025-06-20")
+            assert r_ca["settled_count"] == 1 and r_ca["total_cash_credited"] == 5000.0 and r_ca["total_shares_added"] == 500
+            ca_row = conn.execute(
+                "SELECT acq_date, rem_shares, taxable_base_total, taxable_base_rem FROM paper_corporate_actions WHERE code='600519' AND ex_date='2025-06-20'"
+            ).fetchone()
+            # Taxable base MUST be 1000 * (5.0 + 0.2*1.0) = 5200.0 (excluding 0.3 capital reserve transfer!)
+            assert ca_row[0] == "2025-06-01" and ca_row[1] == 1500
+            assert abs(float(ca_row[2]) - 5200.0) < 0.01 and abs(float(ca_row[3]) - 5200.0) < 0.01
+
+        def _do_sell(sell_date: str, qty: int, px: float, code: str = "600519", name: str = "贵州茅台", asset_type: str = "STOCK"):
+            with patch.object(pb, "_today_str", return_value=sell_date), \
+                 patch.object(pb, "_now_str", return_value=f"{sell_date} 14:30:00"):
+                with db.get_conn() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        """
+                        INSERT INTO paper_orders
+                            (code, name, asset_type, direction, order_type, order_price, order_qty,
+                             filled_price, filled_qty, fee, status, reason, order_time, trade_date)
+                        VALUES (?, ?, ?, 'SELL', 'MARKET', ?, ?, 0.0, 0, 0.0, 'PENDING', 'test_sell', ?, ?)
+                        """,
+                        (code, name, asset_type, px, qty, f"{sell_date} 14:30:00", sell_date),
+                    )
+                    oid = cur.lastrowid
+                    fee_out, rpnl_out = pb._execute_fill_in_tx(
+                        conn, oid, code, name, asset_type, "SELL", px, qty,
+                        0.0, 0.0, 0.0, "test_sell", 60, "LIVE_FORWARD",
+                    )
+                    return {"fee": fee_out, "realized_pnl": rpnl_out}
+
+        # Sell #1: 600/1500 shares on 2025-06-25 (<=1M -> 20%): taxable=2080.0, div_tax=416.00
+        tr1 = _do_sell("2025-06-25", 600, 65.0)
+        std_fee1 = pb.calc_trade_fee("600519", "SELL", 65.0, 600)
+        assert abs(tr1["fee"] - round(std_fee1 + 416.0, 2)) < 0.01, f"Unexpected Sell#1 fee: {tr1}"
+
+        with db.get_conn() as conn:
+            ca1 = conn.execute(
+                "SELECT rem_shares, taxable_base_rem, tax_withheld_total FROM paper_corporate_actions WHERE code='600519' AND ex_date='2025-06-20'"
+            ).fetchone()
+            cash1, rpnl1 = conn.execute("SELECT cash, realized_pnl FROM paper_account WHERE id=1").fetchone()
+            qty1, cost1 = conn.execute("SELECT total_qty, avg_cost FROM paper_positions WHERE code='600519'").fetchone()
+            tr1_reason = conn.execute("SELECT reason FROM paper_trades ORDER BY trade_id DESC LIMIT 1").fetchone()[0]
+        assert ca1[0] == 900 and abs(ca1[1] - 3120.0) < 0.01 and abs(ca1[2] - 416.0) < 0.01
+        assert "[红利税-416.00元]" in tr1_reason
+        # Double-entry conservation check at price 65.0!
+        tot_asset1 = cash1 + qty1 * 65.0
+        unreal1 = (65.0 - cost1) * qty1
+        assert abs((tot_asset1 - 1000000.0) - (rpnl1 + unreal1)) < 0.15, (
+            f"Double-entry mismatch after Sell#1: dAsset={tot_asset1-1000000.0:.2f}, r+u={rpnl1+unreal1:.2f}"
+        )
+
+        # Sell #2: 450/900 shares on 2025-08-01 (>1M, <=1Y -> 10%): taxable=1560.0, div_tax=156.00
+        tr2 = _do_sell("2025-08-01", 450, 65.0)
+        std_fee2 = pb.calc_trade_fee("600519", "SELL", 65.0, 450)
+        assert abs(tr2["fee"] - round(std_fee2 + 156.0, 2)) < 0.01, f"Unexpected Sell#2 fee: {tr2}"
+
+        # Sell #3: final 450 shares on 2026-06-05 (>1Y -> 0% exempt!): div_tax=0.00
+        tr3 = _do_sell("2026-06-05", 450, 65.0)
+        std_fee3 = pb.calc_trade_fee("600519", "SELL", 65.0, 450)
+        assert abs(tr3["fee"] - std_fee3) < 0.01, f"Unexpected Sell#3 (>1Y exempt) fee: {tr3}"
+
+        with db.get_conn() as conn:
+            # Verify _ensure_account_initialized reconciliation preserves corporate-action cash_credited in realized_pnl!
+            pb._ensure_account_initialized(conn)
+            ca3 = conn.execute(
+                "SELECT rem_shares, taxable_base_rem, tax_withheld_total FROM paper_corporate_actions WHERE code='600519' AND ex_date='2025-06-20'"
+            ).fetchone()
+            cash3, rpnl3 = conn.execute("SELECT cash, realized_pnl FROM paper_account WHERE id=1").fetchone()
+            # Also verify ETFs are strictly exempt from dividend tax even if a corporate_action row existed
+            conn.execute(
+                """
+                INSERT INTO paper_positions
+                    (code, name, asset_type, total_qty, avail_qty, locked_today_qty, locked_date,
+                     avg_cost, last_price, stop_loss, take_profit, high_since_buy, entry_date,
+                     horizon, note, origin_tag, updated_at)
+                VALUES ('512890', '红利低波ETF', 'ETF', 1000, 1000, 0, '2025-06-01',
+                        1.2, 1.2, 0.0, 0.0, 1.2, '2025-06-01', 60, '', 'LIVE_FORWARD', '2025-06-01 10:00:00')
+                """
+            )
+        assert ca3[0] == 0 and abs(ca3[1]) < 1e-6 and abs(ca3[2] - 572.0) < 0.01
+        assert abs((cash3 - 1000000.0) - rpnl3) < 0.15, f"Final cash!=realized_pnl: cash_d={cash3-1000000.0:.2f}, rpnl={rpnl3:.2f}"
+        tr_etf = _do_sell("2025-06-10", 1000, 1.25, code="512890", name="红利低波ETF", asset_type="ETF")
+        assert abs(tr_etf["fee"] - pb.calc_trade_fee("512890", "SELL", 1.25, 1000)) < 0.01
+        print("[PASS] test_5_differential_dividend_tax_paper_broker (20%/10%/0% exact, stk_co & ETF exempt, FIFO partial sells & double-entry conserved)")
+    finally:
+        db.DB_PATH = orig_db_path
+        try:
+            os.remove(tmp_db)
+        except Exception:
+            pass
+
+
+def test_6_backtest_fifo_dividend_tax_and_state():
+    """验证回测引擎 FifoDividendTaxLedger 多批次先进先出核算、dividend_pit 数据覆盖率及 v5_core_state.json 税后字段。"""
+    import json
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    from research_p1_factors import FifoDividendTaxLedger
+
+    # Synthetic 2-lot FIFO test:
+    # Lot 1 bought 2025-05-01 (100 sh), Lot 2 bought 2025-06-15 (100 sh)
+    # Ex-div on t=50 (2025-06-20), prev_px=10.0, ratio=0.05 -> each lot accrues 50.0 RMB taxable base
+    ledger = FifoDividendTaxLedger({(50, 0): 0.05}, enabled=True)
+    ledger.add_lot(0, "2025-05-01", 100.0)
+    ledger.add_lot(0, "2025-06-15", 100.0)
+    ledger.accrue_day(50, "2025-06-20", {0: 10.0})
+
+    # Partial sell 150 sh on 2025-07-01:
+    #   - 100 sh from Lot 1 (2M -> 10%): 50.0 * 0.10 = 5.0
+    #   -  50 sh from Lot 2 (16d -> 20%): 25.0 * 0.20 = 5.0
+    t1 = ledger.sell_fifo(0, 150.0, "2025-07-01", full_close=False)
+    assert abs(t1 - 10.0) < 1e-9, f"Expected 10.0 FIFO tax, got {t1}"
+    # Remaining 50 sh from Lot 2 sold on 2026-07-01 (>1Y -> 0% exempt!)
+    t2 = ledger.sell_fifo(0, 50.0, "2026-07-01", full_close=True)
+    assert abs(t2 - 0.0) < 1e-9, f"Expected 0.0 (>1Y exempt) tax, got {t2}"
+    assert abs(ledger.base_20_total - 25.0) < 1e-9 and abs(ledger.base_10_total - 50.0) < 1e-9 and abs(ledger.base_0_total - 25.0) < 1e-9
+
+    # Verify dividend_pit coverage in stock.db
+    with db.get_conn() as conn:
+        cnt, n_codes = conn.execute("SELECT COUNT(*), COUNT(DISTINCT code) FROM dividend_pit").fetchone()
+    assert cnt >= 30000 and n_codes >= 5000, f"dividend_pit incomplete: rows={cnt}, codes={n_codes}"
+
+    # Verify v5_core_state.json carries after-tax dividend tax metadata & realistic annual drag
+    with open(os.path.join(ROOT, "v5_core_state.json"), "r", encoding="utf-8") as fp:
+        st = json.load(fp)
+    assert st.get("dividend_tax_model", {}).get("enabled") is True
+    assert st.get("dividend_tax_model", {}).get("strategy_decision_altered") is False
+    q_dt = float(st.get("quarterly_div_tax_pct", -1.0))
+    m_dt = float(st.get("monthly_div_tax_pct", -1.0))
+    assert 0.05 <= q_dt <= 1.50 and 0.05 <= m_dt <= 1.50, f"Unexpected div_tax_pct: Q={q_dt}, M={m_dt}"
+    print(f"[PASS] test_6_backtest_fifo_dividend_tax_and_state (dividend_pit={cnt:,} rows/{n_codes:,} stocks, Q_div_tax={q_dt:.2f}%/yr, M_div_tax={m_dt:.2f}%/yr)")
+
+
 if __name__ == "__main__":
     test_1_split_invariance_and_strict_ttm()
     test_2_v5_immune_to_fishing_line_half_sell()
     test_3_corporate_action_dividend_and_bonus_settlement()
     test_4_etf_adj_factor_preserved_on_intraday_upsert()
-    print("\nALL 4 PEER-REVIEW FIX REGRESSION TESTS PASSED!")
+    test_5_differential_dividend_tax_paper_broker()
+    test_6_backtest_fifo_dividend_tax_and_state()
+    print("\nALL 6 PEER-REVIEW & DIVIDEND-TAX REGRESSION TESTS PASSED!")

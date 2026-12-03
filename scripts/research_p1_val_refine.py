@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from research_p1_factors import build_or_load_matrix, compute_factors
+from research_p1_factors import build_or_load_matrix, compute_factors, FifoDividendTaxLedger, load_dividend_pit_events
 from research_p1_portfolio import run_daily_mtm_backtest
 
 
@@ -161,7 +161,12 @@ def run_open_exec_check(d: dict, f: dict, score: np.ndarray, elig: np.ndarray, s
     max_per_ind = kw.get("max_per_ind", 4)
     base_slip_bps = kw.get("base_slip_bps", 15.0)
     small_slip_bps = kw.get("small_slip_bps", 20.0)
+    enable_div_tax = kw.get("enable_div_tax", True)
     comm_bps = 2.5
+
+    if enable_div_tax and ("div_tax_ratio" not in d):
+        load_dividend_pit_events(d)
+    div_ledger = FifoDividendTaxLedger(d.get("div_tax_ratio"), enabled=enable_div_tax)
 
     i_start = max(130, int(np.searchsorted(dates, start_date, side="left")))
     i_end = min(len(dates) - 1, int(np.searchsorted(dates, end_date, side="right")) - 1)
@@ -180,12 +185,15 @@ def run_open_exec_check(d: dict, f: dict, score: np.ndarray, elig: np.ndarray, s
         stamp = 0.0010 if d_str < "2023-08-28" else 0.0005
         comm = comm_bps / 10000.0
 
+        div_ledger.accrue_day(t, d_str, last_px)
+
         for ci in list(shares.keys()):
             if np.isfinite(close[t, ci]) and close[t, ci] > 0:
                 last_px[ci] = float(close[t, ci])
             if is_delist[ci] and t >= last_v[ci]:
                 liq_p = float(close[last_v[ci], ci]) * 0.90
-                cash += max(0.0, shares[ci] * liq_p * (1.0 - comm - stamp - small_slip_bps / 10000.0))
+                div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                cash += shares[ci] * liq_p * (1.0 - comm - stamp - small_slip_bps / 10000.0) - div_tax
                 del shares[ci]
                 last_px.pop(ci, None)
                 pending_sells.discard(ci)
@@ -232,7 +240,8 @@ def run_open_exec_check(d: dict, f: dict, score: np.ndarray, elig: np.ndarray, s
             if np.isfinite(op) and op > 0 and np.isfinite(vol[t, ci]) and vol[t, ci] > 0:
                 if not (np.isfinite(pc) and pc > 0 and (op / pc - 1.0) <= -0.095):
                     sr = (small_slip_bps if (mv[t, ci] < 50.0 or amt20[t, ci] < 1e8) else base_slip_bps) / 10000.0
-                    cash += max(0.0, shares[ci] * op * (1.0 - sr - comm - stamp))
+                    div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                    cash += shares[ci] * op * (1.0 - sr - comm - stamp) - div_tax
                     del shares[ci]
                     last_px.pop(ci, None)
                     pending_sells.discard(ci)
@@ -257,7 +266,9 @@ def run_open_exec_check(d: dict, f: dict, score: np.ndarray, elig: np.ndarray, s
                     op = float(open_p[t, ci])
                     sr = (small_slip_bps if (mv[t, ci] < 50.0 or amt20[t, ci] < 1e8) else base_slip_bps) / 10000.0
                     gross_b = spend / (1.0 + sr + comm)
-                    shares[ci] = gross_b / op
+                    bought_sh = gross_b / op
+                    shares[ci] = bought_sh
+                    div_ledger.add_lot(ci, d_str, bought_sh)
                     last_px[ci] = float(close[t, ci]) if np.isfinite(close[t, ci]) and close[t, ci] > 0 else op
                     cash -= spend
                     pending_buys = [x for x in pending_buys if x != ci]
@@ -279,7 +290,8 @@ def run_open_exec_check(d: dict, f: dict, score: np.ndarray, elig: np.ndarray, s
     ann_v = np.std(dr, ddof=1) * np.sqrt(242.0) * 100.0
     shp = (np.mean(dr) * 242.0 - 0.02) / (ann_v / 100.0 + 1e-12)
     mdd = float(np.min(nav / np.maximum.accumulate(nav) - 1.0)) * 100.0
-    return {"cagr": cagr, "vol": ann_v, "sharpe": shp, "max_dd": mdd, "ind_hist": ind_hist}
+    ann_div_tax = float((div_ledger.total_div_tax / max(yrs, 1e-6)) / float(np.mean(nav))) * 100.0
+    return {"cagr": cagr, "vol": ann_v, "sharpe": shp, "max_dd": mdd, "ann_div_tax": ann_div_tax, "ind_hist": ind_hist}
 
 
 if __name__ == "__main__":

@@ -251,13 +251,109 @@ def calc_trade_fee(code: str, direction: str, price: float, qty: int) -> float:
     return round(comm + transfer + stamp, 2)
 
 
-_SCHEMA_MIGRATED = False
+def _add_calendar_months(d: datetime.date, months: int) -> datetime.date:
+    """按公历对日推进 N 个自然月（月末自动截断至目标月最后一天，严格匹配中登持股期限规则）。"""
+    import calendar as _cal
+
+    total_m = (d.year * 12 + (d.month - 1)) + int(months)
+    ny = total_m // 12
+    nm = (total_m % 12) + 1
+    nd = min(d.day, _cal.monthrange(ny, nm)[1])
+    return datetime.date(ny, nm, nd)
+
+
+def calc_cn_dividend_tax_rate(buy_date: str, sell_date: str) -> float:
+    """
+    中国 A 股个人投资者股息红利差别化个人所得税税率（财税〔2012〕85号 / 财税〔2015〕101号）：
+      - 持股期限 <= 1 个月（含 1 个月，按公历对日计算）：20%
+      - 持股期限 > 1 个月 且 <= 1 年（含 1 年）：10%
+      - 持股期限 > 1 年：免征（0%）
+    """
+    bd_s = str(buy_date or "").strip()[:10]
+    sd_s = str(sell_date or "").strip()[:10]
+    if len(bd_s) != 10 or len(sd_s) != 10:
+        return 0.10
+    try:
+        bd = datetime.date.fromisoformat(bd_s)
+        sd = datetime.date.fromisoformat(sd_s)
+    except Exception:
+        return 0.10
+    if sd <= _add_calendar_months(bd, 1):
+        return 0.20
+    if sd <= _add_calendar_months(bd, 12):
+        return 0.10
+    return 0.0
+
+
+def _settle_sell_dividend_tax_in_tx(
+    conn,
+    code: str,
+    sell_qty: int,
+    sell_date: str,
+    fallback_entry_date: str,
+    old_tot_qty: int,
+) -> tuple[float, list[str]]:
+    """
+    在卖出成交事务内按 FIFO 核算并补扣该笔卖出对应的 A 股差别化红利税（现金红利 + 送红股 1 元面值；转增股本免税）。
+    返回 (total_div_tax_rmb, detail_tags)。
+    """
+    if sell_qty <= 0 or is_etf_code(code):
+        return 0.0, []
+    cur = conn.cursor()
+    try:
+        rows = cur.execute(
+            """
+            SELECT ex_date, COALESCE(acq_date, ''), COALESCE(rem_shares, 0),
+                   COALESCE(taxable_base_rem, 0.0), COALESCE(tax_withheld_total, 0.0)
+            FROM paper_corporate_actions
+            WHERE code = ? AND rem_shares > 0 AND taxable_base_rem > 1e-6 AND ex_date <= ?
+            ORDER BY ex_date ASC
+            """,
+            (code, str(sell_date)[:10]),
+        ).fetchall()
+    except Exception:
+        return 0.0, []
+    if not rows:
+        return 0.0, []
+
+    is_full_close = int(sell_qty) >= int(old_tot_qty or 0)
+    total_tax = 0.0
+    tags: list[str] = []
+    for ex_d, acq_d, rem_sh, base_rem, withheld_prev in rows:
+        rem_sh_i = int(rem_sh or 0)
+        base_rem_f = float(base_rem or 0.0)
+        if rem_sh_i <= 0 or base_rem_f <= 1e-6:
+            continue
+        take_sh = rem_sh_i if is_full_close else min(int(sell_qty), rem_sh_i)
+        frac = 1.0 if (is_full_close or take_sh >= rem_sh_i) else (float(take_sh) / float(rem_sh_i))
+        tax_base = base_rem_f * frac
+        eff_buy_d = str(acq_d or fallback_entry_date or "")[:10]
+        rate = calc_cn_dividend_tax_rate(eff_buy_d, sell_date)
+        tax_amt = round(tax_base * rate, 2)
+        new_rem_sh = max(0, rem_sh_i - take_sh)
+        new_base_rem = 0.0 if new_rem_sh == 0 else max(0.0, round(base_rem_f - tax_base, 4))
+        new_withheld = round(float(withheld_prev or 0.0) + tax_amt, 2)
+        cur.execute(
+            """
+            UPDATE paper_corporate_actions
+            SET rem_shares = ?, taxable_base_rem = ?, tax_withheld_total = ?
+            WHERE code = ? AND ex_date = ?
+            """,
+            (new_rem_sh, new_base_rem, new_withheld, code, ex_d),
+        )
+        if tax_amt > 0:
+            total_tax += tax_amt
+            tags.append(f"{ex_d}:{int(round(rate * 100))}%(-{tax_amt:.2f}元)")
+    return round(total_tax, 2), tags
+
+
+_SCHEMA_MIGRATED_PATHS: set[str] = set()
 
 
 def _ensure_account_initialized(conn) -> dict:
-    global _SCHEMA_MIGRATED
     cur = conn.cursor()
-    if not _SCHEMA_MIGRATED:
+    cur_db_key = str(getattr(db, "DB_PATH", "") or "")
+    if cur_db_key not in _SCHEMA_MIGRATED_PATHS:
         db.init_db()
         for mig_sql in (
             "ALTER TABLE paper_account ADD COLUMN day_start_date TEXT DEFAULT ''",
@@ -316,15 +412,21 @@ def _ensure_account_initialized(conn) -> dict:
             )
         except Exception:
             pass
-        _SCHEMA_MIGRATED = True
+        _SCHEMA_MIGRATED_PATHS.add(cur_db_key)
 
-    # 【修复对账差额】：始终以 paper_trades 现存流水的真实 SUM(realized_pnl) 与 SUM(fee) 校验 paper_account，仅在有差额时写入
+    # 【修复对账差额】：以 paper_trades 流水 + paper_corporate_actions 现金红利总和校验 paper_account，仅在有差额时写入
     try:
         sums = cur.execute(
             "SELECT COALESCE(SUM(realized_pnl), 0.0), COALESCE(SUM(fee), 0.0) FROM paper_trades"
         ).fetchone()
+        div_cash_sum = 0.0
+        try:
+            _dr = cur.execute("SELECT COALESCE(SUM(cash_credited), 0.0) FROM paper_corporate_actions").fetchone()
+            div_cash_sum = float(_dr[0] or 0.0) if _dr else 0.0
+        except Exception:
+            div_cash_sum = 0.0
         if sums:
-            true_rpnl = round(float(sums[0] or 0.0), 2)
+            true_rpnl = round(float(sums[0] or 0.0) + div_cash_sum, 2)
             true_fee = round(float(sums[1] or 0.0), 2)
             acc_chk = cur.execute("SELECT realized_pnl, total_fee FROM paper_account WHERE id=1").fetchone()
             if acc_chk and (abs(float(acc_chk[0] or 0) - true_rpnl) > 0.005 or abs(float(acc_chk[1] or 0) - true_fee) > 0.005):
@@ -386,6 +488,10 @@ def reset_paper_account(init_capital: float = 1_000_000.0) -> dict:
         conn.execute("DELETE FROM paper_positions")
         conn.execute("DELETE FROM paper_orders")
         conn.execute("DELETE FROM paper_trades")
+        try:
+            conn.execute("DELETE FROM paper_corporate_actions")
+        except Exception:
+            pass
         conn.execute(
             "UPDATE paper_account SET init_capital=?, cash=?, frozen_cash=0.0, "
             "realized_pnl=0.0, total_fee=0.0, day_start_date=?, day_start_asset=?, updated_at=? WHERE id=1",
@@ -995,7 +1101,16 @@ def _execute_fill_in_tx(
                 ),
             )
     else:
-        # SELL 成交结算
+        # SELL 成交结算（含 A 股分红后卖出差别化红利税 FIFO 补扣）
+        div_tax = 0.0
+        if pos_row:
+            old_tot, old_avail, old_lock, old_sfrz, old_avg, old_sl, old_tp, old_high, old_ed, old_note, old_hz, old_orig = pos_row
+            div_tax, _tax_tags = _settle_sell_dividend_tax_in_tx(
+                conn, code, int(fill_qty), today, str(old_ed or ""), int(old_tot),
+            )
+            if div_tax > 0:
+                fee = round(fee + div_tax, 2)
+                reason = ((reason or "").strip() + f" [红利税-{div_tax:.2f}元]").strip()
         net_proceeds = amount - fee
         cash = cash + net_proceeds
         if pos_row:
@@ -1010,13 +1125,20 @@ def _execute_fill_in_tx(
             new_tot = max(0, int(old_tot) - int(fill_qty))
             if reserved_cash < 0:
                 # reserved_cash < 0 标记该卖单已预冻结 sell_frozen_qty
-                new_sfrz = max(0, int(old_sfrz) - int(fill_qty))
-                new_avail = int(old_avail)
+                new_sfrz = max(0, int(old_sfrz or 0) - int(fill_qty))
+                new_avail = int(old_avail or 0)
             else:
-                new_sfrz = int(old_sfrz)
-                new_avail = max(0, int(old_avail) - int(fill_qty))
+                new_sfrz = int(old_sfrz or 0)
+                new_avail = max(0, int(old_avail or 0) - int(fill_qty))
             if new_tot <= 0:
                 cur.execute("DELETE FROM paper_positions WHERE code = ?", (code,))
+                try:
+                    cur.execute(
+                        "UPDATE paper_corporate_actions SET rem_shares = 0, taxable_base_rem = 0.0 WHERE code = ? AND rem_shares > 0",
+                        (code,),
+                    )
+                except Exception:
+                    pass
             else:
                 cur.execute(
                     """

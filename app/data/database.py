@@ -123,6 +123,24 @@ def init_db():
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_adj_factors_code ON adj_factors(code)"
         )
+        # 【分红红利税核算底座】官方除权除息与送转明细表 (Tushare dividend 实施记录，严格区分送红股与转增股本)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dividend_pit (
+                code          TEXT NOT NULL,
+                ex_date       TEXT NOT NULL,
+                end_date      TEXT DEFAULT '',
+                cash_div_tax  REAL DEFAULT 0.0,
+                stk_bo_rate   REAL DEFAULT 0.0,
+                stk_co_rate   REAL DEFAULT 0.0,
+                stk_div       REAL DEFAULT 0.0,
+                PRIMARY KEY (code, ex_date)
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dividend_pit_exdate ON dividend_pit(ex_date)"
+        )
         # 大盘指数日线(如上证000001/沪深300),用于"大盘趋势过滤"
         cur.execute(
             """
@@ -497,22 +515,40 @@ def init_db():
             )
             """
         )
-        # 6b) 模拟盘持仓分红派息与送转股自动结算台账 (幂等防重复派发)
+        # 6b) 模拟盘持仓分红派息与送转股自动结算台账 (幂等防重复派发 + 差别化红利税 FIFO 跟踪)
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS paper_corporate_actions (
-                code            TEXT NOT NULL,
-                ex_date         TEXT NOT NULL,
-                cash_div_per_sh REAL DEFAULT 0.0,
-                stk_div_per_sh  REAL DEFAULT 0.0,
-                old_qty         INTEGER DEFAULT 0,
-                new_qty         INTEGER DEFAULT 0,
-                cash_credited   REAL DEFAULT 0.0,
-                settled_at      TEXT,
+                code               TEXT NOT NULL,
+                ex_date            TEXT NOT NULL,
+                cash_div_per_sh    REAL DEFAULT 0.0,
+                stk_div_per_sh     REAL DEFAULT 0.0,
+                stk_bo_per_sh      REAL DEFAULT 0.0,
+                old_qty            INTEGER DEFAULT 0,
+                new_qty            INTEGER DEFAULT 0,
+                cash_credited      REAL DEFAULT 0.0,
+                acq_date           TEXT DEFAULT '',
+                rem_shares         INTEGER DEFAULT 0,
+                taxable_base_total REAL DEFAULT 0.0,
+                taxable_base_rem   REAL DEFAULT 0.0,
+                tax_withheld_total REAL DEFAULT 0.0,
+                settled_at         TEXT,
                 PRIMARY KEY (code, ex_date)
             )
             """
         )
+        for _mig_ca in (
+            "ALTER TABLE paper_corporate_actions ADD COLUMN stk_bo_per_sh REAL DEFAULT 0.0",
+            "ALTER TABLE paper_corporate_actions ADD COLUMN acq_date TEXT DEFAULT ''",
+            "ALTER TABLE paper_corporate_actions ADD COLUMN rem_shares INTEGER DEFAULT 0",
+            "ALTER TABLE paper_corporate_actions ADD COLUMN taxable_base_total REAL DEFAULT 0.0",
+            "ALTER TABLE paper_corporate_actions ADD COLUMN taxable_base_rem REAL DEFAULT 0.0",
+            "ALTER TABLE paper_corporate_actions ADD COLUMN tax_withheld_total REAL DEFAULT 0.0",
+        ):
+            try:
+                cur.execute(_mig_ca)
+            except Exception:
+                pass
         # 6) 场外开放式公募基金业绩库 (20000+ 只公募基金，含净值与各周期收益率、费率、规模、机构占比、最大回撤)
         cur.execute(
             """

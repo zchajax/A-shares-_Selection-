@@ -724,18 +724,36 @@ def settle_paper_corporate_actions_ts(
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS paper_corporate_actions (
-            code            TEXT NOT NULL,
-            ex_date         TEXT NOT NULL,
-            cash_div_per_sh REAL DEFAULT 0.0,
-            stk_div_per_sh  REAL DEFAULT 0.0,
-            old_qty         INTEGER DEFAULT 0,
-            new_qty         INTEGER DEFAULT 0,
-            cash_credited   REAL DEFAULT 0.0,
-            settled_at      TEXT,
+            code               TEXT NOT NULL,
+            ex_date            TEXT NOT NULL,
+            cash_div_per_sh    REAL DEFAULT 0.0,
+            stk_div_per_sh     REAL DEFAULT 0.0,
+            stk_bo_per_sh      REAL DEFAULT 0.0,
+            old_qty            INTEGER DEFAULT 0,
+            new_qty            INTEGER DEFAULT 0,
+            cash_credited      REAL DEFAULT 0.0,
+            acq_date           TEXT DEFAULT '',
+            rem_shares         INTEGER DEFAULT 0,
+            taxable_base_total REAL DEFAULT 0.0,
+            taxable_base_rem   REAL DEFAULT 0.0,
+            tax_withheld_total REAL DEFAULT 0.0,
+            settled_at         TEXT,
             PRIMARY KEY (code, ex_date)
         )
         """
     )
+    for _mig_sql in (
+        "ALTER TABLE paper_corporate_actions ADD COLUMN stk_bo_per_sh REAL DEFAULT 0.0",
+        "ALTER TABLE paper_corporate_actions ADD COLUMN acq_date TEXT DEFAULT ''",
+        "ALTER TABLE paper_corporate_actions ADD COLUMN rem_shares INTEGER DEFAULT 0",
+        "ALTER TABLE paper_corporate_actions ADD COLUMN taxable_base_total REAL DEFAULT 0.0",
+        "ALTER TABLE paper_corporate_actions ADD COLUMN taxable_base_rem REAL DEFAULT 0.0",
+        "ALTER TABLE paper_corporate_actions ADD COLUMN tax_withheld_total REAL DEFAULT 0.0",
+    ):
+        try:
+            conn.execute(_mig_sql)
+        except Exception:
+            pass
     pos_rows = conn.execute(
         """
         SELECT code, name, total_qty, avail_qty, avg_cost, COALESCE(entry_date, ''), COALESCE(note, '')
@@ -790,9 +808,11 @@ def settle_paper_corporate_actions_ts(
                 continue
 
             cash_sh = max(0.0, _safe_float(d_it.get("cash_div_tax")) or 0.0)
+            stk_bo_sh = max(0.0, _safe_float(d_it.get("stk_bo_rate")) or 0.0)
+            stk_co_sh = max(0.0, _safe_float(d_it.get("stk_co_rate")) or 0.0)
             stk_sh = max(0.0, _safe_float(d_it.get("stk_div")) or 0.0)
             if stk_sh <= 0.0:
-                stk_sh = max(0.0, (_safe_float(d_it.get("stk_bo_rate")) or 0.0) + (_safe_float(d_it.get("stk_co_rate")) or 0.0))
+                stk_sh = stk_bo_sh + stk_co_sh
             if cash_sh <= 0.0 and stk_sh <= 0.0:
                 continue
 
@@ -802,6 +822,21 @@ def settle_paper_corporate_actions_ts(
             new_avail = cur_avail + bonus_qty
             # 标准复式记账：现金红利已直接计入 realized_pnl 与 cash，因此 avg_cost 仅按送转股数折算（严禁再扣减 cash_cred 导致双计盈亏！）
             new_cost = max(0.01, round((cur_cost * cur_qty) / max(1, new_qty), 4))
+            # A股差别化红利税应税基数：现金红利(税前) + 送红股面值(1元/股)；资本公积转增股本(stk_co_rate)免征红利税
+            taxable_base = round(cur_qty * (cash_sh + stk_bo_sh * 1.0), 4)
+
+            # 若本次发生送转股，需同步按比例放大该股此前尚未平仓结算的旧分红记录 rem_shares（保持应税金额不变）
+            if stk_sh > 0.0:
+                open_prev = conn.execute(
+                    "SELECT ex_date, rem_shares FROM paper_corporate_actions WHERE code=? AND rem_shares > 0",
+                    (code,),
+                ).fetchall()
+                for prev_ex, prev_rem in open_prev:
+                    scaled_rem = int(round(int(prev_rem) * (1.0 + stk_sh)))
+                    conn.execute(
+                        "UPDATE paper_corporate_actions SET rem_shares=? WHERE code=? AND ex_date=?",
+                        (max(1, scaled_rem), code, prev_ex),
+                    )
 
             tag_parts = []
             if cash_cred > 0:
@@ -822,10 +857,16 @@ def settle_paper_corporate_actions_ts(
             conn.execute(
                 """
                 INSERT INTO paper_corporate_actions
-                    (code, ex_date, cash_div_per_sh, stk_div_per_sh, old_qty, new_qty, cash_credited, settled_at)
-                VALUES (?,?,?,?,?,?,?,?)
+                    (code, ex_date, cash_div_per_sh, stk_div_per_sh, stk_bo_per_sh,
+                     old_qty, new_qty, cash_credited,
+                     acq_date, rem_shares, taxable_base_total, taxable_base_rem, tax_withheld_total, settled_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
-                (code, ex_iso, cash_sh, stk_sh, cur_qty, new_qty, cash_cred, now_s),
+                (
+                    code, ex_iso, cash_sh, stk_sh, stk_bo_sh,
+                    cur_qty, new_qty, cash_cred,
+                    ed_iso, new_qty if taxable_base > 0 else 0, taxable_base, taxable_base, 0.0, now_s,
+                ),
             )
             try:
                 conn.execute(
@@ -862,6 +903,85 @@ def settle_paper_corporate_actions_ts(
         "total_shares_added": total_shares_added,
         "events": settled_events,
     }
+
+
+def sync_dividend_pit_for_dates_ts(
+    conn: sqlite3.Connection,
+    ex_dates_iso: list[str],
+) -> int:
+    """按除权除息日同步全市场已实施分红送转明细至 dividend_pit（供回测与红利税精确核算）。"""
+    if not ex_dates_iso:
+        return 0
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dividend_pit (
+            code          TEXT NOT NULL,
+            ex_date       TEXT NOT NULL,
+            end_date      TEXT DEFAULT '',
+            cash_div_tax  REAL DEFAULT 0.0,
+            stk_bo_rate   REAL DEFAULT 0.0,
+            stk_co_rate   REAL DEFAULT 0.0,
+            stk_div       REAL DEFAULT 0.0,
+            PRIMARY KEY (code, ex_date)
+        )
+        """
+    )
+    agg: dict[tuple[str, str], list[Any]] = {}
+    for d_iso in ex_dates_iso:
+        ymd = _to_ymd(d_iso)
+        if len(ymd) != 8:
+            continue
+        try:
+            items = _ts_dicts(
+                "dividend",
+                params={"ex_date": ymd},
+                fields="ts_code,end_date,div_proc,stk_div,stk_bo_rate,stk_co_rate,cash_div_tax,ex_date",
+            )
+        except Exception:
+            continue
+        for it in items:
+            if str(it.get("div_proc") or "").strip() != "实施":
+                continue
+            code = ts_code_to_code(it.get("ts_code", ""))
+            ex_d = fmt_iso_date(it.get("ex_date")) or fmt_iso_date(ymd)
+            if not code or not ex_d:
+                continue
+            c_div = max(0.0, _safe_float(it.get("cash_div_tax")) or 0.0)
+            bo = max(0.0, _safe_float(it.get("stk_bo_rate")) or 0.0)
+            co = max(0.0, _safe_float(it.get("stk_co_rate")) or 0.0)
+            sd = max(0.0, _safe_float(it.get("stk_div")) or 0.0)
+            if sd <= 0.0:
+                sd = bo + co
+            if c_div <= 0.0 and sd <= 0.0:
+                continue
+            ed = fmt_iso_date(it.get("end_date")) or ""
+            key = (code, ex_d)
+            if key not in agg:
+                agg[key] = [ed, c_div, bo, co, sd]
+            else:
+                # 同一除权日若罕见存在两期同时实施，累加分红送转比例
+                if ed > agg[key][0]:
+                    agg[key][0] = ed
+                agg[key][1] += c_div
+                agg[key][2] += bo
+                agg[key][3] += co
+                agg[key][4] += sd
+    if not agg:
+        return 0
+    rows = [
+        (code, ex_d, v[0], round(v[1], 6), round(v[2], 6), round(v[3], 6), round(v[4], 6))
+        for (code, ex_d), v in agg.items()
+    ]
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO dividend_pit
+            (code, ex_date, end_date, cash_div_tax, stk_bo_rate, stk_co_rate, stk_div)
+        VALUES (?,?,?,?,?,?,?)
+        """,
+        rows,
+    )
+    conn.commit()
+    return len(rows)
 
 
 def settle_paper_corporate_actions_standalone(asof_date: Optional[str] = None) -> dict[str, Any]:
@@ -907,10 +1027,12 @@ def sync_daily_incremental_ts(
             day_stats.append({"date": iso_d, **st_d})
 
         idx_etf_stats = {"index_rows": 0, "etf_rows": 0}
+        div_pit_rows = 0
         if missing_dates:
             if progress_cb:
-                progress_cb("Tushare 同步 8 大基准指数与场内 ETF 含息前复权...")
+                progress_cb("Tushare 同步 8 大基准指数、ETF 与当日除权分红明细 (dividend_pit)...")
             idx_etf_stats = _sync_indices_and_etfs_window(conn, missing_dates[0], missing_dates[-1])
+            div_pit_rows = sync_dividend_pit_for_dates_ts(conn, missing_dates)
 
         meta_stats = {}
         if refresh_meta or (missing_dates and datetime.date.today().weekday() == 0):

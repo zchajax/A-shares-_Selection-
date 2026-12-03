@@ -32,13 +32,203 @@ import pandas as pd
 DB_PATH = r"G:\stock\data_cache\stock.db"
 CACHE_PATH = r"G:\stock\data_cache\p1_factor_panel_cache.pkl"
 
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+from app.trade.paper_broker import calc_cn_dividend_tax_rate
+
+
+def load_dividend_pit_events(d: dict, db_path: str = DB_PATH) -> dict[tuple[int, int], float]:
+    """
+    Load official Tushare PIT ex-dividend events from `dividend_pit` and map each
+    (ex_date, code) -> (t_idx, ci): taxable_ratio = (cash_div_tax + stk_bo_rate * 1.0) / raw_close[t_prev, ci].
+    Capital reserve transfers (`stk_co_rate`) are tax-exempt (0%) under Chinese tax law.
+    Attached dynamically so the 1.4GB panel pickle never needs to be rewritten.
+    """
+    events: dict[tuple[int, int], float] = {}
+    if not os.path.exists(db_path):
+        d["div_tax_ratio"] = events
+        return events
+    conn = sqlite3.connect(db_path)
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dividend_pit'"
+        ).fetchone()
+        if not has_tbl:
+            d["div_tax_ratio"] = events
+            return events
+        rows = conn.execute(
+            """
+            SELECT code, ex_date, COALESCE(cash_div_tax, 0.0), COALESCE(stk_bo_rate, 0.0)
+            FROM dividend_pit
+            WHERE COALESCE(cash_div_tax, 0.0) > 0 OR COALESCE(stk_bo_rate, 0.0) > 0
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        d["div_tax_ratio"] = events
+        return events
+
+    dates = d["dates"]
+    dates_arr = np.array(dates, dtype=object)
+    code_to_idx = {c: i for i, c in enumerate(d["codes"])}
+    raw_close = d["raw_close"]
+    T = len(dates)
+
+    for code, ex_date, cash_div, stk_bo in rows:
+        ci = code_to_idx.get(str(code).zfill(6))
+        if ci is None:
+            continue
+        ex_s = str(ex_date or "")[:10]
+        if len(ex_s) != 10:
+            continue
+        taxable_ps = max(0.0, float(cash_div or 0.0)) + max(0.0, float(stk_bo or 0.0)) * 1.0
+        if taxable_ps <= 0.0:
+            continue
+        t_idx = int(np.searchsorted(dates_arr, ex_s, side="left"))
+        if t_idx <= 0 or t_idx >= T:
+            continue
+        # Record-date unadjusted close: look back up to 30 trading days if briefly suspended on t_idx - 1
+        prev_rc = np.nan
+        for k in range(t_idx - 1, max(-1, t_idx - 31), -1):
+            v = float(raw_close[k, ci])
+            if np.isfinite(v) and v > 0.0:
+                prev_rc = v
+                break
+        if not (np.isfinite(prev_rc) and prev_rc > 0.0):
+            continue
+        ratio = min(0.80, taxable_ps / prev_rc)
+        if ratio > 0.0:
+            key = (t_idx, ci)
+            events[key] = min(0.80, events.get(key, 0.0) + ratio)
+
+    d["div_tax_ratio"] = events
+    return events
+
+
+class FifoDividendTaxLedger:
+    """
+    Exact FIFO China A-share differential dividend withholding tax tracker for Daily MTM backtests.
+      - Holding period: buy_date -> sell_date (statutory calendar-month/year rule via calc_cn_dividend_tax_rate):
+          <= 1 month -> 20%, > 1 month & <= 1 year -> 10%, > 1 year -> 0%.
+      - Taxable base: cash_div_tax + stk_bo_rate * 1.0 RMB/share (capital reserve transfer stk_co_rate exempt).
+      - In adjusted-price MTM backtests, `lot_shares * prev_adj_close` equals exact RMB market value
+        held at record-date close (`t - 1`), so multiplying by `taxable_ratio = taxable_ps / prev_raw_close`
+        yields exact RMB taxable dividend base with zero split distortion.
+    """
+
+    def __init__(self, div_tax_ratio: dict[tuple[int, int], float] | None = None, enabled: bool = True):
+        self.div_tax_ratio = div_tax_ratio or {}
+        self.enabled = bool(enabled)
+        # ci -> list of [buy_date_str, lot_shares, accrued_taxable_base_nav]
+        self.lots: dict[int, list[list]] = {}
+        self.total_div_tax = 0.0
+        self.tax_20_total = 0.0
+        self.tax_10_total = 0.0
+        self.base_20_total = 0.0
+        self.base_10_total = 0.0
+        self.base_0_total = 0.0
+        self.events_accrued = 0
+
+    def add_lot(self, ci: int, buy_date: str, lot_shares: float) -> None:
+        if (not self.enabled) or lot_shares <= 1e-12:
+            return
+        self.lots.setdefault(ci, []).append([str(buy_date)[:10], float(lot_shares), 0.0])
+
+    def accrue_day(self, t_idx: int, ex_date: str, held_last_px: dict[int, float]) -> None:
+        """MUST be called on day `t_idx` BEFORE `last_px[ci]` is updated to `close[t_idx, ci]`!"""
+        if (not self.enabled) or (not self.div_tax_ratio) or (not self.lots):
+            return
+        ex_s = str(ex_date)[:10]
+        for ci, lot_list in self.lots.items():
+            ratio = self.div_tax_ratio.get((t_idx, ci))
+            if not ratio:
+                continue
+            prev_px = float(held_last_px.get(ci, 0.0))
+            if prev_px <= 0.0:
+                continue
+            hit_any = False
+            for lot in lot_list:
+                if lot[0] < ex_s and lot[1] > 1e-12:
+                    lot[2] += lot[1] * prev_px * ratio
+                    hit_any = True
+            if hit_any:
+                self.events_accrued += 1
+
+    def sell_fifo(self, ci: int, sell_shares: float, sell_date: str, full_close: bool = False) -> float:
+        if not self.enabled:
+            self.lots.pop(ci, None) if full_close else None
+            return 0.0
+        lot_list = self.lots.get(ci)
+        if not lot_list:
+            return 0.0
+        sd_s = str(sell_date)[:10]
+        tax_sum = 0.0
+        if full_close:
+            for buy_d, _lsh, base_rmb in lot_list:
+                if base_rmb > 1e-12:
+                    rate = calc_cn_dividend_tax_rate(buy_d, sd_s)
+                    tax = base_rmb * rate
+                    tax_sum += tax
+                    if rate >= 0.19:
+                        self.tax_20_total += tax
+                        self.base_20_total += base_rmb
+                    elif rate >= 0.09:
+                        self.tax_10_total += tax
+                        self.base_10_total += base_rmb
+                    else:
+                        self.base_0_total += base_rmb
+            self.lots.pop(ci, None)
+        else:
+            rem = float(sell_shares)
+            new_lots = []
+            for lot in lot_list:
+                buy_d, lsh, base_rmb = lot
+                if rem <= 1e-12:
+                    new_lots.append(lot)
+                    continue
+                if lsh <= rem + 1e-12:
+                    take_base = base_rmb
+                    rem -= lsh
+                else:
+                    frac = rem / lsh
+                    take_base = base_rmb * frac
+                    lot[1] = lsh - rem
+                    lot[2] = max(0.0, base_rmb - take_base)
+                    rem = 0.0
+                    new_lots.append(lot)
+                if take_base > 1e-12:
+                    rate = calc_cn_dividend_tax_rate(buy_d, sd_s)
+                    tax = take_base * rate
+                    tax_sum += tax
+                    if rate >= 0.19:
+                        self.tax_20_total += tax
+                        self.base_20_total += take_base
+                    elif rate >= 0.09:
+                        self.tax_10_total += tax
+                        self.base_10_total += take_base
+                    else:
+                        self.base_0_total += take_base
+            if new_lots:
+                self.lots[ci] = new_lots
+            else:
+                self.lots.pop(ci, None)
+        self.total_div_tax += tax_sum
+        return tax_sum
+
 
 def build_or_load_matrix(force_rebuild: bool = False) -> dict:
     if (not force_rebuild) and os.path.exists(CACHE_PATH):
         t0 = time.time()
         with open(CACHE_PATH, "rb") as f:
             data = pickle.load(f)
-        print(f"[Cache] Loaded panel cache in {time.time()-t0:.2f}s: T={len(data['dates'])}, N={len(data['codes'])}")
+        load_dividend_pit_events(data, DB_PATH)
+        print(
+            f"[Cache] Loaded panel cache in {time.time()-t0:.2f}s: "
+            f"T={len(data['dates'])}, N={len(data['codes'])}, div_events={len(data.get('div_tax_ratio', {})):,}"
+        )
         return data
 
     t0 = time.time()
@@ -363,6 +553,7 @@ def build_or_load_matrix(force_rebuild: bool = False) -> dict:
     print(f"[Build] Saving cache to {CACHE_PATH} (total {time.time()-t0:.1f}s)...")
     with open(CACHE_PATH, "wb") as f:
         pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+    load_dividend_pit_events(data, DB_PATH)
     return data
 
 

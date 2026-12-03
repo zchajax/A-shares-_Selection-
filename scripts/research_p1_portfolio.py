@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from research_p1_factors import build_or_load_matrix, compute_factors
+from research_p1_factors import build_or_load_matrix, compute_factors, FifoDividendTaxLedger, load_dividend_pit_events
 
 
 def cs_rank_mat(arr: np.ndarray, mask: np.ndarray, industries: np.ndarray | None = None) -> np.ndarray:
@@ -173,6 +173,7 @@ def run_daily_mtm_backtest(
     base_slip_bps: float = 15.0,
     small_slip_bps: float = 20.0,
     comm_bps: float = 2.5,
+    enable_div_tax: bool = True,
 ) -> dict:
     """
     100% Strict Daily Mark-to-Market Cash+Shares Portfolio Simulator.
@@ -181,6 +182,8 @@ def run_daily_mtm_backtest(
       - Cannot sell if t_exec is suspended or limit-down (<= -9.5%) -> stays held and retries daily!
       - Forced liquidation if stock delists while held: exits at last_valid_close * 0.90.
       - Daily NAV marked using last known close (with delist haircut immediately upon last_valid_idx).
+      - When enable_div_tax=True, deducts exact FIFO A-share differential dividend withholding tax
+        upon every sell/trim/delisting (<=1M: 20%, 1M~1Y: 10%, >1Y: 0%; cash + bonus shares taxable).
     """
     dates = d["dates"]
     T, N = d["close"].shape
@@ -197,6 +200,10 @@ def run_daily_mtm_backtest(
     last_v = d["last_valid_idx"]
     is_delist = d["list_status"] == "D"
 
+    if enable_div_tax and ("div_tax_ratio" not in d):
+        load_dividend_pit_events(d)
+    div_ledger = FifoDividendTaxLedger(d.get("div_tax_ratio"), enabled=enable_div_tax)
+
     i_start = int(np.searchsorted(dates, start_date, side="left"))
     i_end = int(np.searchsorted(dates, end_date, side="right")) - 1
     i_start = max(130, i_start)
@@ -210,6 +217,7 @@ def run_daily_mtm_backtest(
 
     nav = np.full(i_end - i_start + 1, np.nan, dtype=np.float64)
     total_traded = 0.0
+    total_trade_cost = 0.0
     total_cost = 0.0
     delist_hits = 0
     rebal_counter = 0
@@ -251,6 +259,9 @@ def run_daily_mtm_backtest(
         stamp = _stamp_rate(d_str)
         comm = comm_bps / 10000.0
 
+        # 0. Accrue ex-dividend taxable base using record-date close (`last_px` from t-1) BEFORE updating prices!
+        div_ledger.accrue_day(t, d_str, last_px)
+
         # 1. Update last known prices & check delisting hits BEFORE trading
         for ci in list(shares.keys()):
             if np.isfinite(close[t, ci]) and close[t, ci] > 0:
@@ -260,9 +271,11 @@ def run_daily_mtm_backtest(
                 liq_p = float(close[last_v[ci], ci]) * 0.90
                 gross_val = shares[ci] * liq_p
                 cost = gross_val * (comm + stamp + small_slip_bps / 10000.0)
-                cash += max(0.0, gross_val - cost)
+                div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                cash += gross_val - cost - div_tax
                 total_traded += gross_val
-                total_cost += cost
+                total_trade_cost += cost
+                total_cost += cost + div_tax
                 del shares[ci]
                 last_px.pop(ci, None)
                 pending_sells.discard(ci)
@@ -326,9 +339,11 @@ def run_daily_mtm_backtest(
                 gross_val = shares[ci] * px
                 sr = _slip_rate(t, ci)
                 cost = gross_val * (sr + comm + stamp)
-                cash += max(0.0, gross_val - cost)
+                div_tax = div_ledger.sell_fifo(ci, shares[ci], d_str, full_close=True)
+                cash += gross_val - cost - div_tax
                 total_traded += gross_val
-                total_cost += cost
+                total_trade_cost += cost
+                total_cost += cost + div_tax
                 del shares[ci]
                 last_px.pop(ci, None)
                 pending_sells.discard(ci)
@@ -361,10 +376,13 @@ def run_daily_mtm_backtest(
                     # Total cash spent = gross_buy * (1 + sr + comm)
                     gross_buy = spend / (1.0 + sr + comm)
                     cost = spend - gross_buy
-                    shares[ci] = gross_buy / px
+                    bought_sh = gross_buy / px
+                    shares[ci] = bought_sh
+                    div_ledger.add_lot(ci, d_str, bought_sh)
                     last_px[ci] = px
                     cash -= spend
                     total_traded += gross_buy
+                    total_trade_cost += cost
                     total_cost += cost
                     pending_buys = [x for x in pending_buys if x != ci]
 
@@ -383,10 +401,13 @@ def run_daily_mtm_backtest(
                     px = float(close[t, ci])
                     sr = _slip_rate(t, ci)
                     cost = trim_gross * (sr + comm + stamp)
-                    shares[ci] -= trim_gross / px
-                    cash += max(0.0, trim_gross - cost)
+                    trim_sh = trim_gross / px
+                    div_tax = div_ledger.sell_fifo(ci, trim_sh, d_str, full_close=False)
+                    shares[ci] -= trim_sh
+                    cash += trim_gross - cost - div_tax
                     total_traded += trim_gross
-                    total_cost += cost
+                    total_trade_cost += cost
+                    total_cost += cost + div_tax
 
         # 6. Mark-to-Market daily NAV
         eq_val = cash + sum(shares[ci] * last_px.get(ci, 0.0) for ci in shares)
@@ -405,8 +426,12 @@ def run_daily_mtm_backtest(
     dd = nav / peak - 1.0
     max_dd = float(np.min(dd))
     calmar = float(cagr / (abs(max_dd) + 1e-9))
-    ann_turn = float((total_traded / max(years, 1e-6)) / float(np.mean(nav)))
-    ann_cost = float((total_cost / max(years, 1e-6)) / float(np.mean(nav)))
+    mean_nav = float(np.mean(nav))
+    ann_turn = float((total_traded / max(years, 1e-6)) / mean_nav)
+    ann_trade_cost = float((total_trade_cost / max(years, 1e-6)) / mean_nav)
+    ann_div_tax = float((div_ledger.total_div_tax / max(years, 1e-6)) / mean_nav)
+    ann_cost = float((total_cost / max(years, 1e-6)) / mean_nav)
+    base_tot = div_ledger.base_20_total + div_ledger.base_10_total + div_ledger.base_0_total
 
     # Benchmark alignment & Information Ratio / Newey-West t-stat vs 512890 (hldb) and HS300
     hldb_seg = d["benchmarks"]["hldb"][i_start:i_end + 1]
@@ -439,7 +464,17 @@ def run_daily_mtm_backtest(
         "max_dd": max_dd * 100.0,
         "calmar": calmar,
         "ann_turn": ann_turn,
+        "ann_trade_cost": ann_trade_cost * 100.0,
+        "ann_div_tax": ann_div_tax * 100.0,
         "ann_cost": ann_cost * 100.0,
+        "div_tax_breakdown": {
+            "base_20_pct": round(div_ledger.base_20_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "base_10_pct": round(div_ledger.base_10_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "base_0_pct": round(div_ledger.base_0_total / base_tot * 100.0, 1) if base_tot > 0 else 0.0,
+            "tax_20_share_pct": round(div_ledger.tax_20_total / div_ledger.total_div_tax * 100.0, 1) if div_ledger.total_div_tax > 0 else 0.0,
+            "tax_10_share_pct": round(div_ledger.tax_10_total / div_ledger.total_div_tax * 100.0, 1) if div_ledger.total_div_tax > 0 else 0.0,
+            "events_accrued": div_ledger.events_accrued,
+        },
         "ir_hldb": ir_hldb,
         "nw_t_hldb": nw_t_hldb,
         "delist_hits": delist_hits,
