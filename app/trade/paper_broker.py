@@ -72,17 +72,63 @@ def get_protection_health(max_lag_seconds: float = 20.0) -> dict:
     }
 
 
+# 【P2-2】中国 A 股（上交所/深交所）法定节假日休市日历（2024 ~ 2027，不含周末）
+_CN_ASHARE_HOLIDAYS = {
+    # 2024
+    "2024-01-01",
+    "2024-02-09", "2024-02-12", "2024-02-13", "2024-02-14", "2024-02-15", "2024-02-16",
+    "2024-04-04", "2024-04-05",
+    "2024-05-01", "2024-05-02", "2024-05-03",
+    "2024-06-10",
+    "2024-09-16", "2024-09-17",
+    "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07",
+    # 2025
+    "2025-01-01",
+    "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04",
+    "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-05",
+    "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026（按国务院办公厅与沪深交易所 2026 年休市安排）
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027（元旦/春节/清明/劳动/端午/中秋/国庆预置）
+    "2027-01-01",
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+}
+
+
+def is_cn_ashare_holiday(d_str: str) -> bool:
+    """判断 YYYY-MM-DD 是否属于 A 股法定节假日休市日。"""
+    return str(d_str or "")[:10] in _CN_ASHARE_HOLIDAYS
+
+
 def get_trading_session_state(dt: Optional[datetime.datetime] = None) -> dict:
     """
-    【修复 R02】精确判定 A 股交易日与盘中交易阶段：
-      - 区分连续竞价/尾盘集合竞价 (can_match_live=True) 与 盘前/午休/盘后/周末 (can_match_live=False)；
+    【修复 R02 + P2-2】精确判定 A 股交易日与盘中交易阶段：
+      - 识别周末与沪深交易所法定节假日（春节/清明/劳动/端午/中秋/国庆/元旦）；
+      - 区分连续竞价/尾盘集合竞价 (can_match_live=True) 与 盘前/午休/盘后/周末/节假日 (can_match_live=False)；
       - 用于隔离『盘中正式前向账本 (LIVE_FORWARD)』与『非交易时段功能演练账本 (DRILL_REHEARSAL)』。
     """
     now_dt = dt or datetime.datetime.now()
     wd = now_dt.weekday()
     hm = now_dt.hour * 100 + now_dt.minute
+    d_str = now_dt.strftime("%Y-%m-%d")
     if wd >= 5:
         return {"phase": "WEEKEND", "phase_cn": "周末休市", "is_trading_day": False, "can_match_live": False}
+    cal_open = db.is_open_in_trade_cal(d_str)
+    if cal_open is False or (cal_open is None and is_cn_ashare_holiday(d_str)):
+        return {"phase": "HOLIDAY", "phase_cn": "法定节假日休市", "is_trading_day": False, "can_match_live": False}
     if hm < 915:
         return {"phase": "PRE_MARKET", "phase_cn": "盘前准备期", "is_trading_day": True, "can_match_live": False}
     if 915 <= hm < 925:
@@ -640,9 +686,11 @@ def fetch_quotes_batch(codes: list[str], sync_kline: bool = True) -> dict[str, d
                 db.upsert_kline_rows(safe_upsert_rows)
             for c_ex, q_ex in ex_rights_codes:
                 try:
-                    if not is_etf_code(c_ex):
+                    if is_etf_code(c_ex):
+                        fetcher.update_etf_kline(c_ex, start_date="20150601", incremental=False)
+                    else:
                         fetcher.update_kline(
-                            c_ex, start_date="20210101", incremental=False, reload=False,
+                            c_ex, start_date="20150601", incremental=False, reload=False,
                             qt_bar={
                                 "date": q_ex["date"], "open": q_ex["open"], "high": q_ex["high"],
                                 "low": q_ex["low"], "close": q_ex["price"], "prev_close": q_ex["prev_close"],
@@ -1728,10 +1776,12 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                 events.append(f"挂单卖出成交：#{oid} 【{code} {nm}】 {o_qty}股 @ {fill_p:.2f} (盈亏 {pnl:+.2f}元)")
 
         # 2) 更新持仓最新价，并检查 ATR 自动止损 / 目标止盈 / 高浮盈冲高回落钓鱼线单向半仓锁利
+        # 【关键护栏】：V5_CORE / V5_CASH_CUSHION 持仓彻底豁免一切盘中机械止损与钓鱼线半仓锁利，确保实盘与回测 100% 一致！
         pos_now = cur.execute(
-            "SELECT code, name, asset_type, total_qty, avail_qty, stop_loss, take_profit, high_since_buy, last_price, avg_cost, COALESCE(horizon, 10), COALESCE(note, '') FROM paper_positions"
+            "SELECT code, name, asset_type, total_qty, avail_qty, stop_loss, take_profit, high_since_buy, "
+            "last_price, avg_cost, COALESCE(horizon, 10), COALESCE(note, ''), COALESCE(origin_tag, '') FROM paper_positions"
         ).fetchall()
-        for code, nm, atype, tot_q, avail_q, sl, tp, high_b, prev_lp, avg_c, pos_hz, pos_note in pos_now:
+        for code, nm, atype, tot_q, avail_q, sl, tp, high_b, prev_lp, avg_c, pos_hz, pos_note, orig_tag in pos_now:
             q = quotes.get(code)
             ref_p = float(prev_lp or avg_c or 0.0)
             if not q or not is_valid_quote_tick(code, q.get("price", 0), ref_price=ref_p, q=q):
@@ -1745,7 +1795,12 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                 "UPDATE paper_positions SET last_price=?, high_since_buy=?, updated_at=? WHERE code=?",
                 (cur_p, new_high, now, code),
             )
-            if acc["auto_sl_tp"] and int(avail_q) > 0 and not is_bond_cash_etf(code):
+            if (
+                acc["auto_sl_tp"]
+                and int(avail_q) > 0
+                and not is_bond_cash_etf(code)
+                and str(orig_tag or "") not in ("V5_CORE", "V5_CASH_CUSHION")
+            ):
                 sl_v = float(sl or 0.0)
                 tp_v = float(tp or 0.0)
                 dn_lim = q.get("down_limit")
@@ -1764,6 +1819,12 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                         events.append(f"[!] 止损退出受阻：【{code} {nm}】已封死跌停({cur_p:.2f})且买一量=0，持仓保留盯市无法按止损线理想脱身")
                         continue
                     eff_btag = "LIVE_FORWARD" if sess["can_match_live"] else "DRILL_REHEARSAL"
+                    # 【P2-2 真实止损滑点】：自动止损/止盈市价退出必须穿透五档买盘吃单计算冲击滑点，严禁按理想价 cur_p 零滑点成交
+                    sweep_sl = compute_orderbook_sweep_fill(
+                        code, q, "SELL", cur_p, int(avail_q), order_type="MARKET"
+                    )
+                    sl_fill_p = float(sweep_sl.get("fill_price") or cur_p)
+                    sl_slip_bps = float(sweep_sl.get("slippage_bps") or 0.0)
                     cur.execute(
                         """
                         INSERT INTO paper_orders
@@ -1771,15 +1832,16 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                              filled_price, filled_qty, fee, status, stop_loss, take_profit, reason, order_time, trade_date, horizon, book_tag)
                         VALUES (?,?,?,?,?,?,?, 0,0,0, 'PENDING', 0,0, ?,?,?,?,?)
                         """,
-                        (code, nm, atype, "SELL", "MARKET", cur_p, int(avail_q), trig_reason, now, today, int(pos_hz or 10), eff_btag),
+                        (code, nm, atype, "SELL", "MARKET", sl_fill_p, int(avail_q), trig_reason, now, today, int(pos_hz or 10), eff_btag),
                     )
                     oid = int(cur.lastrowid)
                     fee, pnl = _execute_fill_in_tx(
                         conn, oid, code, nm, atype, "SELL",
-                        cur_p, int(avail_q), 0.0, 0.0, 0.0, trig_reason,
+                        sl_fill_p, int(avail_q), 0.0, 0.0, 0.0, trig_reason,
                         horizon=int(pos_hz or 10), book_tag=eff_btag,
                     )
-                    events.append(f"{trig_reason}：【{code} {nm}】 {avail_q}股 @ {cur_p:.2f} (实现盈亏 {pnl:+.2f}元)")
+                    slip_tag = f" [滑点{sl_slip_bps:.1f}bps]" if sl_slip_bps > 0.1 else ""
+                    events.append(f"{trig_reason}：【{code} {nm}】 {avail_q}股 @ {sl_fill_p:.2f}{slip_tag} (实现盈亏 {pnl:+.2f}元)")
                     continue
 
                 # 【模块 1b：高浮盈持仓“早盘巨量拉高+跌破VWAP钓鱼线”单向半仓锁利（绝不日内接回做T）】
@@ -1814,6 +1876,10 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                         half_qty = max(100, (int(avail_q) // 200) * 100)
                         fish_reason = f"冲高回落破VWAP单向锁利半仓"
                         eff_btag = "LIVE_FORWARD" if sess["can_match_live"] else "DRILL_REHEARSAL"
+                        sweep_f = compute_orderbook_sweep_fill(
+                            code, q, "SELL", cur_p, half_qty, order_type="MARKET"
+                        )
+                        fish_fill_p = float(sweep_f.get("fill_price") or cur_p)
                         cur.execute(
                             """
                             INSERT INTO paper_orders
@@ -1821,12 +1887,12 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                                  filled_price, filled_qty, fee, status, stop_loss, take_profit, reason, order_time, trade_date, horizon, book_tag)
                             VALUES (?,?,?,?,?,?,?, 0,0,0, 'PENDING', 0,0, ?,?,?,?,?)
                             """,
-                            (code, nm, atype, "SELL", "MARKET", cur_p, half_qty, fish_reason, now, today, hz_i, eff_btag),
+                            (code, nm, atype, "SELL", "MARKET", fish_fill_p, half_qty, fish_reason, now, today, hz_i, eff_btag),
                         )
                         oid_f = int(cur.lastrowid)
                         _, pnl_f = _execute_fill_in_tx(
                             conn, oid_f, code, nm, atype, "SELL",
-                            cur_p, half_qty, 0.0, 0.0, 0.0, fish_reason,
+                            fish_fill_p, half_qty, 0.0, 0.0, 0.0, fish_reason,
                             horizon=hz_i, book_tag=eff_btag,
                         )
                         new_floor_sl = round(max(sl_v, avg_f * 1.015), 3 if is_etf_code(code) else 2)
@@ -1835,7 +1901,7 @@ def poll_and_match(allow_off_hours_drill: bool = False) -> list[str]:
                             "UPDATE paper_positions SET stop_loss=?, note=?, updated_at=? WHERE code=?",
                             (new_floor_sl, upd_note, now, code),
                         )
-                        events.append(f"★ 钓鱼线半仓锁利：【{code} {nm}】 卖出{half_qty}股 @ {cur_p:.2f} (落袋 {pnl_f:+.2f}元，余仓底线上移至{new_floor_sl:.2f})")
+                        events.append(f"★ 钓鱼线半仓锁利：【{code} {nm}】 卖出{half_qty}股 @ {fish_fill_p:.2f} (落袋 {pnl_f:+.2f}元，余仓底线上移至{new_floor_sl:.2f})")
 
     # 3) 检查并触发 Agent 部署的盘中条件单/高频监控规则 (ACTIVE -> TRIGGERED，带脏报价过滤)
     for rid, code, nm, direction, ctype, tval, o_qty, sl, tp, reason in cond_rows:
@@ -1921,7 +1987,7 @@ def get_positions() -> list[dict]:
 
             ph = ",".join(["?"] * len(held_codes))
             tr_rows = conn.execute(
-                f"SELECT code, SUM(qty), SUM(price * qty) FROM paper_trades "
+                f"SELECT code, SUM(qty), SUM(price * qty + COALESCE(fee, 0)) FROM paper_trades "
                 f"WHERE trade_date=? AND direction='BUY' AND code IN ({ph}) GROUP BY code",
                 (ref_day, *held_codes),
             ).fetchall()
@@ -3113,11 +3179,12 @@ def update_position_sltp(
 
             _, _, eff_mat_floor_td = _get_effective_long_cadence(conn)
             rows = cur.execute(
-                "SELECT code, name, avg_cost, last_price, stop_loss, take_profit, high_since_buy, COALESCE(horizon, 10), COALESCE(entry_date, '') FROM paper_positions"
+                "SELECT code, name, avg_cost, last_price, stop_loss, take_profit, high_since_buy, "
+                "COALESCE(horizon, 10), COALESCE(entry_date, ''), COALESCE(origin_tag, '') FROM paper_positions"
             ).fetchall()
             quotes = fetch_quotes_batch([r[0] for r in rows], sync_kline=False)
-            for c, nm, avg_c, last_p, old_sl, old_tp, high_b, pos_hz, entry_d in rows:
-                if is_bond_cash_etf(c):
+            for c, nm, avg_c, last_p, old_sl, old_tp, high_b, pos_hz, entry_d, orig_tag in rows:
+                if is_bond_cash_etf(c) or str(orig_tag or "") in ("V5_CORE", "V5_CASH_CUSHION"):
                     continue
                 hz_val = int(pos_hz or 10)
                 q = quotes.get(c) or {}

@@ -36,3 +36,5 @@ _verify_*.py
 *.swp
 .DS_Store
 Thumbs.db
+.env.local
+.env

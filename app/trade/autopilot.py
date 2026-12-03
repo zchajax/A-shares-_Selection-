@@ -51,6 +51,8 @@ def _ensure_ap_initialized(conn) -> dict:
         ("done_tail_followup", "done_tail_followup INTEGER DEFAULT 0"),
         ("tranche_interval_days", "tranche_interval_days INTEGER DEFAULT 0"),
         ("rollover_days", "rollover_days INTEGER DEFAULT 0"),
+        ("strategy_mode", "strategy_mode TEXT DEFAULT 'V5_CORE'"),
+        ("done_postclose_sync", "done_postclose_sync INTEGER DEFAULT 0"),
     ):
         if _cn not in existing_ap_cols:
             try:
@@ -65,7 +67,8 @@ def _ensure_ap_initialized(conn) -> dict:
                done_close_review, daily_buys_count, ai_tokens_today, current_stage, updated_at,
                last_tranche_date, open_mature_slot,
                COALESCE(done_midday_radar, 0), COALESCE(done_tail_followup, 0),
-               COALESCE(tranche_interval_days, 0), COALESCE(rollover_days, 0)
+               COALESCE(tranche_interval_days, 0), COALESCE(rollover_days, 0),
+               COALESCE(strategy_mode, 'V5_CORE'), COALESCE(done_postclose_sync, 0)
         FROM autopilot_state WHERE id = 1
         """
     ).fetchone()
@@ -111,9 +114,9 @@ def _ensure_ap_initialized(conn) -> dict:
             """
             UPDATE autopilot_state
             SET last_run_date=?, done_premarket=0, done_midday_radar=0, done_tail_buy=0,
-                done_tail_followup=0, done_cash_sweep=0, done_close_review=0,
+                done_tail_followup=0, done_cash_sweep=0, done_close_review=0, done_postclose_sync=0,
                 daily_buys_count=0, ai_tokens_today=0,
-                current_stage=CASE WHEN enabled=1 THEN '等待09:28早盘定调' ELSE '待命 (IDLE)' END,
+                current_stage=CASE WHEN enabled=1 THEN '等待09:30早盘巡检' ELSE '待命 (IDLE)' END,
                 updated_at=?
             WHERE id=1
             """,
@@ -124,8 +127,8 @@ def _ensure_ap_initialized(conn) -> dict:
     return {
         "enabled": bool(row[0]),
         "horizon": int(row[1] or 60),
-        "max_total_pos_pct": float(row[2] or 90.0),
-        "per_stock_pct": float(row[3] or 2.2),
+        "max_total_pos_pct": float(row[2] or 95.0),
+        "per_stock_pct": float(row[3] or 3.15),
         "max_daily_buys": int(row[4] or 14),
         "daily_loss_limit_pct": float(row[5] or 2.5),
         "auto_bond_sweep": bool(row[6]),
@@ -146,6 +149,8 @@ def _ensure_ap_initialized(conn) -> dict:
         "done_tail_followup": bool(row[21]),
         "tranche_interval_days": int(row[22] or 0),
         "rollover_days": int(row[23] or 0),
+        "strategy_mode": str(row[24] or "V5_CORE"),
+        "done_postclose_sync": bool(row[25]),
     }
 
 
@@ -206,8 +211,9 @@ def configure_autopilot(
     reset_today_flags: bool = False,
     tranche_interval_days: Optional[int] = None,
     rollover_days: Optional[int] = None,
+    strategy_mode: Optional[str] = None,
 ) -> dict:
-    """开启、暂停或修改全天 AI 自动值守参数（支持自定义三槽建仓间隔 tranche_interval_days 与满期轮动天数 rollover_days）。"""
+    """开启、暂停或修改全天 AI 自动值守参数（默认 strategy_mode='V5_CORE' 机构级行业中性高息现金流月度阶梯换仓 + Tushare Pro 数据源）。"""
     now = _now_str()
     with _AP_LOCK, db.get_conn() as conn:
         st = _ensure_ap_initialized(conn)
@@ -222,10 +228,13 @@ def configure_autopilot(
         s_q = st["stock_query"] if stock_query is None else str(stock_query).strip()
         tr_int = st["tranche_interval_days"] if tranche_interval_days is None else max(0, int(tranche_interval_days))
         ro_d = st["rollover_days"] if rollover_days is None else max(0, int(rollover_days))
+        s_mode = st.get("strategy_mode", "V5_CORE") if strategy_mode is None else str(strategy_mode).strip().upper()
+        if s_mode not in ("V5_CORE", "LEGACY_V4"):
+            s_mode = "V5_CORE"
 
         stage_lbl = st["current_stage"]
         if enabled is True and not st["enabled"]:
-            stage_lbl = "值守运行中 (AUTOPILOT ON)"
+            stage_lbl = f"值守运行中 ({s_mode})"
         elif enabled is False:
             stage_lbl = "已暂停 (PAUSED)"
 
@@ -234,29 +243,30 @@ def configure_autopilot(
             UPDATE autopilot_state
             SET enabled=?, horizon=?, max_total_pos_pct=?, per_stock_pct=?, max_daily_buys=?,
                 daily_loss_limit_pct=?, auto_bond_sweep=?, bond_etf_code=?, stock_query=?,
-                tranche_interval_days=?, rollover_days=?,
+                tranche_interval_days=?, rollover_days=?, strategy_mode=?,
                 current_stage=?, updated_at=?
             WHERE id=1
             """,
             (
                 1 if en else 0, hz, m_pos, p_stk, m_buys,
                 d_loss, 1 if b_swp else 0, b_code, s_q,
-                tr_int, ro_d, stage_lbl, now,
+                tr_int, ro_d, s_mode, stage_lbl, now,
             ),
         )
         if reset_today_flags:
             conn.execute(
-                "UPDATE autopilot_state SET done_premarket=0, done_midday_radar=0, done_tail_buy=0, done_tail_followup=0, done_cash_sweep=0, done_close_review=0, daily_buys_count=0 WHERE id=1"
+                "UPDATE autopilot_state SET done_premarket=0, done_midday_radar=0, done_tail_buy=0, "
+                "done_tail_followup=0, done_cash_sweep=0, done_close_review=0, done_postclose_sync=0, daily_buys_count=0 WHERE id=1"
             )
 
     if enabled is True:
         add_autopilot_log(
             "系统启动",
-            f"[√] 已开启全天 AI 自动波段值守：周期={hz}日 | 股票总仓上限={m_pos:.0f}% | 单票={p_stk:.0f}% | 每日最多新买={m_buys}只 | 闲置资金泊入={b_code if b_swp else '关闭'}",
+            f"[√] 已开启全天自动值守：引擎={s_mode} | 股票总仓上限={m_pos:.0f}% | 单票={p_stk:.2f}% | 闲置资金泊入={b_code if b_swp else '关闭'}",
             tone="bull",
         )
     elif enabled is False:
-        add_autopilot_log("系统暂停", "已暂停全天 AI 自动波段值守", tone="warn")
+        add_autopilot_log("系统暂停", "已暂停全天自动值守", tone="warn")
     return get_autopilot_status()
 
 
@@ -267,6 +277,7 @@ _STAGE_LOCK_COLS = (
     "done_tail_followup",
     "done_cash_sweep",
     "done_close_review",
+    "done_postclose_sync",
 )
 
 
@@ -323,14 +334,79 @@ def run_stage_premarket(force: bool = False) -> dict:
         return {"skipped": True, "msg": "今日早盘定调已完成或正由另一进程执行"}
     st_ap = get_autopilot_status(log_limit=1)
 
-    # 无人值守长跑保障：每日早盘自动轻量同步上证指数日线与解禁/暴雷排雷日历（避免多周不点更新导致交易日计数冻结或漏排雷）
+    # 无人值守长跑保障：每日早盘走 Tushare Pro 5000积分官方接口补齐前一交易日增量日线/估值/指数/ETF、结算当日除权分红送转与排雷日历
     if not force:
         try:
-            from app.data import fetcher
-            fetcher.update_index_kline("sh000001", start_date="20210101")
+            from app.data import fetcher, tushare_source as _ts
+            if _ts.is_tushare_configured():
+                _ts.sync_daily_incremental_ts(refresh_meta=(datetime.date.today().weekday() == 0))
+                # 09:20 早盘前先结算当日除权现金红利与送转股，杜绝开盘除权导致盘中净值假跳水或误触日损熔断！
+                _ts.settle_paper_corporate_actions_standalone(asof_date=_today_str())
+            else:
+                fetcher.update_index_kline("sh000001", start_date="20210101")
             fetcher.update_risk_calendar()
         except Exception:
             pass
+
+    # 【V5.0 机构核心模式】：严禁对 V5_CORE 持仓套用老 V4.2 ATR 追踪止损或老 cockpit 选股！
+    # 早盘仅检查 V5.0 硬触发清退条件（新戴帽 ST/*ST、PE<=0、扣非/经营现金流转负、<2元退市红线），其余 30 只静默持有。
+    if str(st_ap.get("strategy_mode") or "V5_CORE").upper() == "V5_CORE":
+        from app.strategy import v5_core
+
+        pos_all = pb.get_positions()
+        held_stocks = [
+            str(p["code"]).zfill(6)
+            for p in pos_all
+            if int(p.get("total_qty") or 0) > 0 and (not pb.is_etf_code(p["code"]))
+        ]
+        pos_by_code = {str(p["code"]).zfill(6): p for p in pos_all}
+        v5_plan = v5_core.compute_v5_rebalance_plan(held_stocks, config=v5_core.DEFAULT_V5_MONTHLY)
+        hard_exits = list(v5_plan.get("sell_hard") or [])
+
+        sold_logs = []
+        for hx in hard_exits:
+            c_hx = str(hx["code"]).zfill(6)
+            p_hx = pos_by_code.get(c_hx)
+            if not p_hx or int(p_hx.get("avail_qty") or 0) <= 0:
+                continue
+            r_s = pb.place_order(
+                code=c_hx,
+                direction="SELL",
+                order_price=0.0,
+                order_qty=int(p_hx["avail_qty"]),
+                order_type="MARKET",
+                reason=f"V5硬排雷清退:{str(hx.get('reason') or '')[:14]}",
+                name=p_hx.get("name") or c_hx,
+                horizon=60,
+            )
+            if r_s.get("ok"):
+                sold_logs.append(f"{c_hx} {p_hx.get('name', '')}({hx.get('reason', '')})")
+
+        # 隔夜巨潮公告雷达（遵循 P1-4 安全铁律：仅作风险预警记录，不经 LLM 直接盲砍）
+        notice_note = ""
+        notice_tokens = 0
+        if not force:
+            try:
+                rem_pos = [p for p in pos_all if (not pb.is_etf_code(p["code"])) and int(p.get("total_qty") or 0) > 0]
+                tri = intel_radar.triage_holding_notices_with_ai(rem_pos, lookback_days=2)
+                notice_tokens = int(tri.get("ai_tokens") or 0)
+                if tri.get("sell_codes"):
+                    notice_note = f" | [公告预警·需人工复核]:{','.join(tri['sell_codes'])} ({str(tri.get('summary') or '')[:30]})"
+                elif tri.get("risk_hits"):
+                    notice_note = f" | 隔夜公告核验安全({len(tri['risk_hits'])}条)"
+            except Exception:
+                pass
+
+        msg = (
+            f"【09:30 V5.0 早盘巡检】 数据源=Tushare Pro (asof={v5_plan.get('asof')}) | "
+            f"在持 V5 核心股 {len(held_stocks)} 只 (无ATR机械止损干扰) | "
+            f"硬排雷清退 {len(sold_logs)} 只"
+            + (f" ({', '.join(sold_logs)})" if sold_logs else " (全员健康)")
+            + notice_note
+        )
+        _set_stage_flag("V5.0 盘中0-Token守护中 (09:30~14:40)", col_flag="done_premarket")
+        add_autopilot_log("09:30 V5早盘巡检", msg, tone="warn" if sold_logs else "bull", ai_tokens=notice_tokens)
+        return {"ok": True, "msg": msg, "strategy_mode": "V5_CORE", "sold": sold_logs, "v5_asof": v5_plan.get("asof")}
 
     hz = st_ap["horizon"]
     t_reg = ck.evaluate_live_intraday_regime(horizon=hz, ttl_sec=0.0)
@@ -460,6 +536,8 @@ def run_stage_midday_radar(force: bool = False) -> dict:
     """
     if not _try_claim_stage_lock("done_midday_radar", force=force):
         return {"skipped": True, "msg": "今日午间公告巡检已完成"}
+    st_ap_mid = get_autopilot_status(log_limit=1)
+    is_v5_mid = str(st_ap_mid.get("strategy_mode") or "V5_CORE").upper() == "V5_CORE"
     sold_logs = []
     used_tokens = 0
     summary_txt = "午间持仓无新增风险公告"
@@ -470,22 +548,25 @@ def run_stage_midday_radar(force: bool = False) -> dict:
             used_tokens = int(tri.get("ai_tokens") or 0)
             summary_txt = str(tri.get("summary") or summary_txt)
             sell_set = set(tri.get("sell_codes") or [])
-            for p in pos_list:
-                if p["code"] in sell_set and int(p.get("avail_qty") or 0) > 0:
-                    q = pb.fetch_quote_fast(p["code"])
-                    lp = max(0.01, float(q.get("bid1") or q.get("price") or p.get("last_price") or p.get("avg_cost") or 1.0))
-                    lim_sell = round(lp * 0.985, 2)
-                    r_s = pb.place_order(
-                        code=p["code"],
-                        direction="SELL",
-                        order_price=lim_sell,
-                        order_qty=int(p["avail_qty"]),
-                        order_type="LIMIT",
-                        reason=f"午间公告排雷:{summary_txt[:14]}",
-                        name=p.get("name") or p["code"],
-                    )
-                    if r_s.get("ok"):
-                        sold_logs.append(f"{p['code']} {p.get('name','')}")
+            if is_v5_mid and sell_set:
+                summary_txt = f"[V5公告预警·需人工复核:{','.join(sorted(sell_set))}] {summary_txt}"
+            elif not is_v5_mid:
+                for p in pos_list:
+                    if p["code"] in sell_set and int(p.get("avail_qty") or 0) > 0:
+                        q = pb.fetch_quote_fast(p["code"])
+                        lp = max(0.01, float(q.get("bid1") or q.get("price") or p.get("last_price") or p.get("avg_cost") or 1.0))
+                        lim_sell = round(lp * 0.985, 2)
+                        r_s = pb.place_order(
+                            code=p["code"],
+                            direction="SELL",
+                            order_price=lim_sell,
+                            order_qty=int(p["avail_qty"]),
+                            order_type="LIMIT",
+                            reason=f"午间公告排雷:{summary_txt[:14]}",
+                            name=p.get("name") or p["code"],
+                        )
+                        if r_s.get("ok"):
+                            sold_logs.append(f"{p['code']} {p.get('name','')}")
         except Exception:
             pass
     _set_stage_flag("盘中高频守护中 (13:00~14:35)", col_flag="done_midday_radar")
@@ -602,18 +683,15 @@ def run_stage_intraday_guard(mock_activity: Optional[dict] = None, mock_indexes:
                                 diag = intel_radar.diagnose_intraday_crash_with_ai(p, q, sec_avg, today_s)
                                 c_toks = int(diag.get("ai_tokens") or 0)
                                 if diag.get("action") == "EXIT_NOW":
-                                    r_ex = pb.place_order(
-                                        code=p["code"],
-                                        direction="SELL",
-                                        order_price=0.0,
-                                        order_qty=int(p["avail_qty"]),
-                                        order_type="MARKET",
-                                        reason=f"盘中急诊斩仓:{str(diag.get('reason') or '')[:14]}",
-                                        name=p.get("name") or p["code"],
+                                    # 【P1-4 风控隔离】：彻底剥夺 LLM 盘中直接市价斩仓权限，严禁基于非结构化舆情触发市价强平；
+                                    # 仅发出最高级别人工确认告警，严格由机械 ATR 止损线或人工复核决定卖出。
+                                    clinic_msg = (
+                                        f"【盘中急诊人工确认告警 · 未自动斩仓】 {p['code']} {p.get('name','')} "
+                                        f"逆板块闪崩({q.get('chg_pct',0):+.2f}% vs 板块{sec_avg:+.2f}%)，"
+                                        f"AI提示疑似利空({diag.get('reason','')})。"
+                                        f"已按风控规则拦截 LLM 市价卖单，请人工核实公告决定是否减仓，机械止损线({float(p.get('stop_loss') or 0):.2f})持续守护中。"
                                     )
-                                    if r_ex.get("ok"):
-                                        clinic_msg = f"【盘中急诊紧急避险】 {p['code']} {p.get('name','')} 逆板块闪崩({q.get('chg_pct',0):+.2f}% vs 板块{sec_avg:+.2f}%)，AI核验突发利空({diag.get('reason','')})，已提前市价斩仓保护！"
-                                        add_autopilot_log("盘中急诊避险", clinic_msg, tone="warn", ai_tokens=c_toks)
+                                    add_autopilot_log("盘中急诊告警", clinic_msg, tone="warn", ai_tokens=c_toks)
                                 elif c_toks > 0:
                                     add_autopilot_log(
                                         "盘中急诊留守",
@@ -785,6 +863,157 @@ def run_stage_tail_selection(
         add_autopilot_log("14:40 尾盘熔断", msg, tone="warn", ai_tokens=0)
         return {"ok": False, "msg": msg}
 
+    # 【V5.0 机构核心模式 · 月度阶梯低换手换仓 (R20 / Buf180 / MaxSwaps<=4 / 0 Token)】
+    if str(st_ap.get("strategy_mode") or "V5_CORE").upper() == "V5_CORE" and mock_activity is None:
+        from app.strategy import v5_core
+
+        v5_st = v5_core.load_v5_state() or {}
+        gen_info = v5_st.get("live_forward_genesis") or {}
+        last_reb_d = str(
+            v5_st.get("last_rebalance_date")
+            or gen_info.get("start_date")
+            or v5_st.get("genesis_date")
+            or ""
+        )[:10]
+        td_elapsed = pb.count_trading_days_since(last_reb_d) if last_reb_d else 999
+        cfg_v5 = v5_core.DEFAULT_V5_MONTHLY
+        reb_step_td = int(cfg_v5.rebal_days)  # 20 trading days
+        target_n = int(cfg_v5.n_hold)         # 30 stocks
+
+        positions = pb.get_positions()
+        held_stocks = [
+            str(p["code"]).zfill(6)
+            for p in positions
+            if int(p.get("total_qty") or 0) > 0 and (not pb.is_etf_code(p["code"]))
+        ]
+        pos_by_code = {str(p["code"]).zfill(6): p for p in positions}
+        v5_plan = v5_core.compute_v5_rebalance_plan(held_stocks, config=cfg_v5)
+        hard_list = list(v5_plan.get("sell_hard") or [])
+        rot_list = list(v5_plan.get("sell_buffer") or [])
+        buy_list = list(v5_plan.get("buy") or [])
+
+        is_monthly_window = (td_elapsed >= reb_step_td) or bool(force)
+        need_slot_refill = (len(held_stocks) < target_n) or bool(hard_list)
+
+        if (not is_monthly_window) and (not need_slot_refill):
+            wait_td = max(1, reb_step_td - td_elapsed)
+            msg = (
+                f"【14:40 V5.0 静默守仓】 当前持有 {len(held_stocks)}/{target_n} 只核心股 (asof={v5_plan.get('asof')})，"
+                f"距上次换仓日({last_reb_d})已过 {td_elapsed}/{reb_step_td} 交易日，剩余 {wait_td} 交易日再评审换仓，今日零换手！"
+            )
+            _set_stage_flag("等待14:54现金归集(V5静默守仓)", col_flag="done_tail_buy")
+            add_autopilot_log("14:40 V5静默守仓", msg, tone="info", ai_tokens=0)
+            return {"ok": True, "strategy_mode": "V5_CORE", "msg": msg, "bought": [], "sold": []}
+
+        # 决定本次需卖出列表：月度换仓窗执行 hard + buffer(最多4只)；月中补槽仅执行 hard
+        sells_to_exec = (hard_list + rot_list) if is_monthly_window else hard_list
+        sold_logs = []
+        for s_it in sells_to_exec:
+            c_s = str(s_it["code"]).zfill(6)
+            p_s = pos_by_code.get(c_s)
+            if not p_s or int(p_s.get("avail_qty") or 0) <= 0:
+                continue
+            r_s = pb.place_order(
+                code=c_s,
+                direction="SELL",
+                order_price=0.0,
+                order_qty=int(p_s["avail_qty"]),
+                order_type="MARKET",
+                reason=f"V5月度换仓卖出:{str(s_it.get('reason') or '')[:14]}",
+                name=p_s.get("name") or c_s,
+                horizon=60,
+            )
+            if r_s.get("ok"):
+                sold_logs.append(f"{c_s} {p_s.get('name', '')}")
+
+        # 确定本次需买入列表（严格补足至 n_hold=30 只，每只等权 ~3.15%）
+        pos_mid = pb.get_positions()
+        cur_held_set = {
+            str(p["code"]).zfill(6)
+            for p in pos_mid
+            if int(p.get("total_qty") or 0) > 0 and (not pb.is_etf_code(p["code"]))
+        }
+        slots_needed = max(0, target_n - len(cur_held_set))
+        buys_to_exec = [b for b in buy_list if str(b["code"]).zfill(6) not in cur_held_set][:slots_needed]
+
+        bought_logs = []
+        if buys_to_exec:
+            acc_now = pb.get_account_summary()
+            tot_asset = max(1.0, float(acc_now["total_asset"]))
+            target_per_stock = tot_asset * 0.95 / float(target_n)
+            est_need = target_per_stock * len(buys_to_exec) * 1.01
+            shortfall = est_need - float(acc_now["cash"])
+
+            # 若现金不足，按需赎回 511360 债券现金垫
+            if shortfall > 100.0:
+                for p in pos_mid:
+                    if pb.is_bond_cash_etf(p["code"]) and int(p.get("avail_qty") or 0) >= 100 and shortfall > 100.0:
+                        lp_b = max(0.01, float(p.get("last_price") or p.get("avg_cost") or 100.0))
+                        need_lots = int((shortfall * 1.005) // (lp_b * 100.0)) + 1
+                        sell_q = min(int(p["avail_qty"]), max(100, need_lots * 100))
+                        r_red = pb.place_order(
+                            code=p["code"], direction="SELL", order_price=0.0, order_qty=sell_q,
+                            order_type="MARKET", reason="V5换仓按需赎回511360现金垫", name=p["name"],
+                        )
+                        if r_red.get("ok"):
+                            shortfall -= sell_q * lp_b
+
+            q_map = pb.fetch_quotes_batch([str(b["code"]).zfill(6) for b in buys_to_exec], sync_kline=False)
+            for b_it in buys_to_exec:
+                c_b = str(b_it["code"]).zfill(6)
+                q_b = q_map.get(c_b) or {}
+                px = float(q_b.get("ask1") or q_b.get("price") or 0.0)
+                if px <= 0:
+                    continue
+                up_lim = q_b.get("up_limit")
+                if up_lim and px >= float(up_lim) - 0.01 and int(q_b.get("ask_total_lots") or 0) == 0:
+                    continue  # 跳过一字涨停买不进标的
+                qty = int(target_per_stock // (px * 100.0)) * 100
+                if qty < 100:
+                    continue
+                r_b = pb.place_order(
+                    code=c_b,
+                    direction="BUY",
+                    order_price=px,
+                    order_qty=qty,
+                    order_type="MARKET",
+                    stop_loss=0.0,
+                    take_profit=0.0,
+                    reason=f"V5月度换仓等权买入(#{b_it.get('rank', '')})",
+                    name=str(b_it.get("name") or q_b.get("name") or c_b),
+                    horizon=60,
+                    max_single_stock_pct=10.0,
+                    max_total_stock_pct=97.0,
+                )
+                if r_b.get("ok"):
+                    bought_logs.append(f"{c_b} {b_it.get('name', '')}")
+                    try:
+                        with db.get_conn() as _conn_v5t:
+                            _conn_v5t.execute(
+                                "UPDATE paper_positions SET origin_tag='V5_CORE', stop_loss=0.0, take_profit=0.0 WHERE code=?",
+                                (c_b,),
+                            )
+                    except Exception:
+                        pass
+
+        # 仅在月度正式换仓窗更新 last_rebalance_date 节拍锚点
+        if is_monthly_window:
+            v5_st["last_rebalance_date"] = _today_str()
+            v5_st["asof"] = v5_plan.get("asof")
+            v5_core.save_v5_state(v5_st)
+
+        mode_lbl = "月度阶梯换仓" if is_monthly_window else "月中硬排雷补槽"
+        msg = (
+            f"【14:40 V5.0 {mode_lbl}】 卖出 {len(sold_logs)} 只"
+            + (f"({', '.join(sold_logs)})" if sold_logs else "")
+            + f" | 等权买入 {len(bought_logs)} 只"
+            + (f"({', '.join(bought_logs)})" if bought_logs else "")
+            + f" | 0 Token 零情绪执行"
+        )
+        _set_stage_flag("等待14:54现金归集", col_flag="done_tail_buy", add_buys=len(bought_logs))
+        add_autopilot_log("14:40 V5尾盘建仓", msg, tone="bull" if (bought_logs or sold_logs) else "info", ai_tokens=0)
+        return {"ok": True, "strategy_mode": "V5_CORE", "msg": msg, "sold": sold_logs, "bought": bought_logs}
+
     hz = st_ap["horizon"]
     live_reg = guard.get("live_regime") or ck.evaluate_live_intraday_regime(
         horizon=hz, ttl_sec=0.0, mock_activity=mock_activity, mock_indexes=mock_indexes
@@ -867,16 +1096,19 @@ def run_stage_tail_selection(
         tranche_cap_pct = min(max_pos_pct, cur_alpha_pos_pct + max(32.0, max_pos_pct / 3.0 + 2.0))
 
     ck_st = ck.load_cockpit_state() or {}
-    # 无人值守防过期保护：若今日确需开立新槽位，但本地驾驶舱候选池已落后 >= 2 个交易日，自动执行增量同步并极速重算最新候选池！
+    # 无人值守防过期保护：若本地数据落后 >= 2 个交易日，走 Tushare Pro 5000积分增量补齐！
     if (not force) and mock_activity is None and pb.count_trading_days_since(str(ck_st.get("asof") or "")) >= 2:
         try:
-            from app.data import fetcher
-            s_df = db.load_stock_list()
-            if s_df is not None and not s_df.empty:
-                fetcher.update_all_kline(s_df["code"].astype(str).tolist(), start_date="20210101", incremental=True, workers=16)
-            fetcher.update_index_kline("sh000001", start_date="20210101")
+            from app.data import fetcher, tushare_source as _ts
+            if _ts.is_tushare_configured():
+                _ts.sync_daily_incremental_ts()
+            else:
+                s_df = db.load_stock_list()
+                if s_df is not None and not s_df.empty:
+                    fetcher.update_all_kline(s_df["code"].astype(str).tolist(), start_date="20210101", incremental=True, workers=16)
+                fetcher.update_index_kline("sh000001", start_date="20210101")
             ck_st = ck.refresh_latest_cockpit_fast() or ck_st
-            add_autopilot_log("自动增量刷新", f"检测到本地候选池落后，已自动同步最新日线并重算候选池 (asof={ck_st.get('asof')})", tone="info")
+            add_autopilot_log("自动增量刷新", f"检测到本地数据落后，已通过 Tushare 自动同步最新日线并重算 (asof={ck_st.get('asof')})", tone="info")
         except Exception:
             pass
     h_sub = (ck_st.get("horizons") or {}).get(str(hz)) or ck_st
@@ -1277,34 +1509,192 @@ def run_stage_close_review(force: bool = False) -> dict:
         f"总仓位: {acc['pos_ratio_pct']:.1f}% ({acc['n_positions']}只) | 分布: [{sec_str}]{exp_note} | "
         f"今日累计消耗 AI 仅 {st_ap['ai_tokens_today']} Tokens"
     )
-    _set_stage_flag("今日值守已完成 (DONE)", col_flag="done_close_review")
+    _set_stage_flag("等待15:40盘后Tushare官方同步", col_flag="done_close_review")
     add_autopilot_log("15:02 收盘日报", msg, tone="bull" if acc["total_ret_pct"] >= 0 else "info", ai_tokens=0)
     return {"ok": True, "msg": msg, "report": rep, "nav_history": nav_snap, "ab_attribution": ab_rep}
+
+
+def run_stage_postclose_tushare_sync(force: bool = False) -> dict:
+    """
+    Stage 6 (15:40 盘后 Tushare Pro 5000积分官方结算全量增量同步 · 0 Token)：
+      - 自动拉取今日官方 daily + adj_factor + daily_basic + 8大指数 + ETF 含息前复权；
+      - 自动侦测除权除息 -> 等比缩放历史 K 线并校准模拟盘持仓 avg_cost；
+      - 同步最新 Tushare 排雷日历并刷新 v5_core_state.json 最新截面打分与硬排雷预警。
+    """
+    if not _try_claim_stage_lock("done_postclose_sync", force=force):
+        return {"skipped": True, "msg": "今日盘后 Tushare 结算同步已完成或正在执行"}
+    from app.data import tushare_source as _ts
+    from app.strategy import v5_core
+
+    if not _ts.is_tushare_configured():
+        _set_stage_flag("今日值守已完成 (DONE)", col_flag="done_postclose_sync")
+        return {"skipped": True, "msg": "未配置 TUSHARE_TOKEN，跳过盘后官方结算同步"}
+
+    is_mon = datetime.date.today().weekday() == 0
+    res = _ts.sync_daily_incremental_ts(refresh_meta=is_mon, include_today_force=force)
+    rc_n = 0
+    try:
+        rc_n = _ts.sync_risk_calendar_ts()
+    except Exception:
+        pass
+
+    pos_list = pb.get_positions()
+    held_stocks = [
+        str(p["code"]).zfill(6)
+        for p in pos_list
+        if int(p.get("total_qty") or 0) > 0 and (not pb.is_etf_code(p["code"]))
+    ]
+    v5_plan = v5_core.compute_v5_rebalance_plan(held_stocks, config=v5_core.DEFAULT_V5_MONTHLY)
+    v5_cs = v5_core.score_v5_cross_section(config=v5_core.DEFAULT_V5_MONTHLY)
+
+    st_json = v5_core.load_v5_state() or {}
+    st_json["asof"] = v5_cs["asof"]
+    st_json["last_daily_sync"] = _now_str()
+    st_json["live_eligible_count"] = v5_cs["eligible_count"]
+    st_json["live_target_top30"] = v5_cs["target_portfolio"]
+    st_json["current_paper_audit"] = v5_plan["summary"]
+    st_json["hard_exit_alerts"] = v5_plan["sell_hard"]
+    v5_core.save_v5_state(st_json)
+
+    synced = res.get("synced_dates") or []
+    ex_n = sum(int(d.get("ex_div_rescaled") or 0) for d in (res.get("day_stats") or []))
+    cal_n = sum(int(d.get("paper_calibrated") or 0) for d in (res.get("day_stats") or []))
+    msg = (
+        f"【15:40 盘后Tushare官方结算】 补齐交易日={synced or ['已最新']} (最新={res.get('new_max_date')}) | "
+        f"除权缩放 {ex_n} 股 / 持仓成本校准 {cal_n} 只 | 排雷日历 {rc_n} 条 | "
+        f"V5硬排雷预警 {len(v5_plan.get('sell_hard') or [])} 只 ({res.get('elapsed_sec', 0)}s)"
+    )
+    _set_stage_flag("今日值守已完成 (DONE)", col_flag="done_postclose_sync")
+    add_autopilot_log("15:40 Tushare结算", msg, tone="warn" if v5_plan.get("sell_hard") else "bull", ai_tokens=0)
+    return {"ok": True, "msg": msg, "sync_result": res, "hard_exit_alerts": v5_plan.get("sell_hard")}
+
+
+_INAPP_SYNC_LOCK = threading.Lock()
+_LAST_CATCHUP_CHECK_TS = 0.0
+_LAST_CORP_SETTLE_DATE = ""
+
+
+def check_and_run_inapp_tushare_sync(now_dt: Optional[datetime.datetime] = None) -> list[str]:
+    """
+    软件内置独立后台 Tushare 自动同步引擎（完全不依赖 Windows 计划任务，且与自动买卖开关 enabled 解耦）：
+      1) 每个交易日 09:15 后（或软件首次启动）：优先结算当日除权现金红利与送转股（严格幂等），杜绝除权日盘中假回撤；
+      2) 交易日 >= 15:40：若今日尚未完成官方盘后结算同步 (done_postclose_sync=0)，自动执行 Stage 6 全市场增量+除权+成本校准；
+      3) 软件启动 / 漏跑补缺：任何时段检测到本地库落后于最新已收盘交易日（如前几天没开软件），自动静默补齐全部缺失交易日，
+         且绝不误锁当日尚未到达的 15:40 盘后结算标记！
+    """
+    global _LAST_CATCHUP_CHECK_TS, _LAST_CORP_SETTLE_DATE
+    if not _INAPP_SYNC_LOCK.acquire(blocking=False):
+        return []
+    try:
+        from app.data import tushare_source as _ts
+        from app.strategy import v5_core
+
+        if not _ts.is_tushare_configured():
+            return []
+
+        now_dt = now_dt or datetime.datetime.now()
+        today_iso = now_dt.strftime("%Y-%m-%d")
+        sess = pb.get_trading_session_state(now_dt)
+        hm = now_dt.hour * 100 + now_dt.minute
+        st = get_autopilot_status(log_limit=1)
+        out_msgs: list[str] = []
+
+        # 分支 0：开盘前 / 盘中每日一次自动检查当日除权日分红派息与送转股（幂等，防止除权日盘中净值假跳水）
+        if sess.get("is_trading_day") and hm >= 915 and _LAST_CORP_SETTLE_DATE != today_iso:
+            _LAST_CORP_SETTLE_DATE = today_iso
+            try:
+                corp_pre = _ts.settle_paper_corporate_actions_standalone(asof_date=today_iso)
+                if int(corp_pre.get("settled_count") or 0) > 0:
+                    out_msgs.append(
+                        f"【早盘除权到账】结算 {corp_pre['settled_count']} 只分红/送转，现金+{corp_pre['total_cash_credited']:,.2f}元 / 股数+{corp_pre['total_shares_added']}股"
+                    )
+            except Exception:
+                pass
+
+        # 分支 1：交易日 >= 15:40 的正式盘后官方结算同步（每日一次，受原子 CAS 锁保护）
+        if sess.get("is_trading_day") and hm >= 1540 and not st.get("done_postclose_sync"):
+            r6 = run_stage_postclose_tushare_sync(force=False)
+            if r6.get("ok") and r6.get("msg"):
+                out_msgs.append(str(r6["msg"]))
+            return out_msgs
+
+        # 分支 2：启动自动补缺（每 5 分钟最多探测一次，极速 SQLite <1ms；有缺失已收盘交易日才触发同步）
+        now_m = time.monotonic()
+        if _LAST_CATCHUP_CHECK_TS > 0 and (now_m - _LAST_CATCHUP_CHECK_TS) < 300.0:
+            return out_msgs
+        _LAST_CATCHUP_CHECK_TS = now_m
+
+        missing = _ts.get_missing_closed_trading_days(include_today_force=False)
+        if not missing:
+            return out_msgs
+
+        res = _ts.sync_daily_incremental_ts(refresh_meta=(now_dt.weekday() == 0))
+        if not res.get("ok"):
+            return out_msgs
+        try:
+            _ts.sync_risk_calendar_ts()
+        except Exception:
+            pass
+
+        pos_list = pb.get_positions()
+        held_stocks = [
+            str(p["code"]).zfill(6)
+            for p in pos_list
+            if int(p.get("total_qty") or 0) > 0 and (not pb.is_etf_code(p["code"]))
+        ]
+        v5_plan = v5_core.compute_v5_rebalance_plan(held_stocks, config=v5_core.DEFAULT_V5_MONTHLY)
+        v5_cs = v5_core.score_v5_cross_section(config=v5_core.DEFAULT_V5_MONTHLY)
+        st_json = v5_core.load_v5_state() or {}
+        st_json["asof"] = v5_cs["asof"]
+        st_json["last_daily_sync"] = _now_str()
+        st_json["live_eligible_count"] = v5_cs["eligible_count"]
+        st_json["live_target_top30"] = v5_cs["target_portfolio"]
+        st_json["current_paper_audit"] = v5_plan["summary"]
+        st_json["hard_exit_alerts"] = v5_plan["sell_hard"]
+        v5_core.save_v5_state(st_json)
+
+        synced = res.get("synced_dates") or []
+        ex_n = sum(int(d.get("ex_div_rescaled") or 0) for d in (res.get("day_stats") or []))
+        cal_n = sum(int(d.get("paper_calibrated") or 0) for d in (res.get("day_stats") or []))
+        msg = (
+            f"【软件内置自动补缺】 Tushare 补齐缺失交易日 {synced} (最新={res.get('new_max_date')}) | "
+            f"除权缩放 {ex_n} 股 / 持仓成本校准 {cal_n} 只 | V5硬排雷预警 {len(v5_plan.get('sell_hard') or [])} 只"
+        )
+        add_autopilot_log("自动数据补缺", msg, tone="warn" if v5_plan.get("sell_hard") else "bull", ai_tokens=0)
+        out_msgs.append(msg)
+        return out_msgs
+    except Exception:
+        return []
+    finally:
+        _INAPP_SYNC_LOCK.release()
 
 
 def check_and_step_autopilot(now_dt: Optional[datetime.datetime] = None) -> list[str]:
     """
     由后台守护循环每 5 秒调用一次（平时 0 Token）：
-    若 Autopilot 开启，按真实盘中时钟自动推进全天 7 节点闭环：
-      - 09:35 ~ 14:59 且未执行过 Stage 1   -> 自动执行 Stage 1 (早盘定调、多阶梯棘轮锁利、隔夜公告排雷与清弱)
-      - 12:55 ~ 13:15 且未执行过 Stage 2b  -> 自动执行 Stage 2b (午间突发公告排雷巡检)
-      - 09:30 ~ 15:00                      -> 持续执行 Stage 2 (盘中多阶梯棘轮 + 动态转灯 + 独立暴跌AI急诊室)
-      - 14:35 ~ 14:55 且未执行过 Stage 3a  -> 自动执行 Stage 3a (尾盘全维情报投决会 + 买一被动低吸挂单)
-      - 14:48 ~ 14:55 且未执行过 Stage 3b  -> 自动执行 Stage 3b (尾盘被动单复核：破VWAP撤单保护 / 稳健补单成交)
-      - 14:54 ~ 14:59 且未执行过 Stage 4   -> 自动执行 Stage 4 (闲置现金泊入 T+0 短融债券 ETF)
-      - >= 15:01 且未执行过 Stage 5        -> 自动执行 Stage 5 (收盘归因复盘日报与前向A/B胜率记账)
+    采用官方 Tushare trade_cal 判断开市日（自动过滤春节/国庆等法定节假日），
+    按真实盘中时钟自动推进全天闭环（默认 V5_CORE 机构低换手模式 + 15:40 Tushare 官方盘后结算同步）：
+      - 09:30 ~ 14:59 且未执行过 Stage 1   -> 早盘 Tushare 补齐 + V5 硬排雷巡检
+      - 12:55 ~ 13:15 且未执行过 Stage 2b  -> 午间突发公告巡检
+      - 09:30 ~ 15:00                      -> 盘中 0-Token 实时五档估值守护
+      - 14:35 ~ 14:55 且未执行过 Stage 3a  -> 尾盘 V5 月度阶梯换仓 / 静默守仓
+      - 14:54 ~ 14:59 且未执行过 Stage 4   -> 闲置现金泊入 511360 债券现金垫
+      - >= 15:01 且未执行过 Stage 5        -> 收盘净值归因复盘日报
+      - >= 15:40 且未执行过 Stage 6        -> 盘后 Tushare Pro 官方全市场日线/估值/除权同步
     """
     st = get_autopilot_status(log_limit=1)
     if not st["enabled"]:
         return []
 
     now_dt = now_dt or datetime.datetime.now()
-    if now_dt.weekday() >= 5:
+    sess = pb.get_trading_session_state(now_dt)
+    if not sess.get("is_trading_day"):
         return []
     hm = now_dt.hour * 100 + now_dt.minute
+    is_v5 = str(st.get("strategy_mode") or "V5_CORE").upper() == "V5_CORE"
     triggered_msgs = []
 
-    if 935 <= hm <= 1459 and not st["done_premarket"]:
+    if 920 <= hm <= 1459 and not st["done_premarket"]:
         r1 = run_stage_premarket(force=False)
         if r1.get("msg"):
             triggered_msgs.append(r1["msg"])
@@ -1325,13 +1715,13 @@ def check_and_step_autopilot(now_dt: Optional[datetime.datetime] = None) -> list
             triggered_msgs.append(r3["msg"])
         st = get_autopilot_status(log_limit=1)
 
-    if 1448 <= hm <= 1455 and st["done_tail_buy"] and not st.get("done_tail_followup"):
+    if (not is_v5) and 1448 <= hm <= 1455 and st["done_tail_buy"] and not st.get("done_tail_followup"):
         r3b = run_stage_tail_followup(force=False)
         if r3b.get("msg"):
             triggered_msgs.append(r3b["msg"])
         st = get_autopilot_status(log_limit=1)
 
-    if 1454 <= hm <= 1459 and not st["done_cash_sweep"] and (hm >= 1456 or st.get("done_tail_followup") or not st["done_tail_buy"]):
+    if 1454 <= hm <= 1459 and not st["done_cash_sweep"] and (is_v5 or hm >= 1456 or st.get("done_tail_followup") or not st["done_tail_buy"]):
         r4 = run_stage_cash_sweep(force=False)
         if r4.get("msg"):
             triggered_msgs.append(r4["msg"])
@@ -1340,6 +1730,11 @@ def check_and_step_autopilot(now_dt: Optional[datetime.datetime] = None) -> list
         r5 = run_stage_close_review(force=False)
         if r5.get("msg"):
             triggered_msgs.append(r5["msg"])
+
+    if hm >= 1540 and not st.get("done_postclose_sync"):
+        r6 = run_stage_postclose_tushare_sync(force=False)
+        if r6.get("msg"):
+            triggered_msgs.append(r6["msg"])
 
     return triggered_msgs
 

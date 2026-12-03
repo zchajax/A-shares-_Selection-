@@ -414,18 +414,13 @@ def evaluate_live_intraday_regime(
     else:
         live_reg_short = REGIME_NEUTRAL
 
-    # V4.0/V4.1 长周期环境闸门：回测实证 60日低估低波核心在暴跌日(u1<25%)低吸恰是超额来源，
-    # 若因单日普跌触发红灯拒买，样本外年化会从 30.4% 暴跌至 11.3%！
-    # 因此 60日/120日 取消盘中红灯拒买：恐慌日提示黄灯分批吸筹(NEUTRAL, 70%仓位)，正常日为绿灯(BULL, 90%仓位)。
-    # 【修复 O1 盘中临界点防抖】：增加 23.5% <-> 28.5% 迟滞缓冲带(5个百分点死区)，彻底根治上涨占比在 25% 附近微幅拉锯时全天刷屏！
-    severe_crash_long = (live_u1 < 0.22 and lim_dn >= 45) or (
-        (sh_chg <= -1.8 or cy_chg <= -3.5 or kc_chg <= -4.2) and live_u1 < 0.26
-    )
-    if cached_prev == REGIME_NEUTRAL and is_long:
-        long_stay_neutral = severe_crash_long or ((not idx_ok) and (live_u1 < 0.285))
+    # 【P1-2 停用 H60/H120 盘中实时闪烁换灯】：
+    # 长周期(60日/120日)持仓横跨 3~6 个月，盘中 3 分钟级别的广度波动纯属日内噪声（此前曾导致单日 7 次红黄绿反复横跳）。
+    # 长周期严格采用盘后日频收盘状态 (eod_reg)，盘中不再因分时广度反复切换仓位灯，仅在极端股灾日记录提示而不闪灯。
+    if is_long:
+        live_reg_long = REGIME_NEUTRAL if eod_reg == REGIME_BEAR else eod_reg
     else:
-        long_stay_neutral = severe_crash_long or ((not idx_ok) and (live_u1 < 0.235))
-    live_reg_long = REGIME_NEUTRAL if long_stay_neutral else REGIME_BULL
+        live_reg_long = REGIME_BULL
 
     live_reg = live_reg_long if is_long else live_reg_short
     live_reg_cn = regime_cn_of(live_reg, h)
@@ -503,20 +498,53 @@ def evaluate_live_intraday_regime(
 
 
 _PIT_CACHE_BY_CODE: Optional[dict[str, tuple]] = None
+_DAILY_BASIC_CACHE_BY_CODE: Optional[dict[str, tuple]] = None
 
 
 def invalidate_pit_cache() -> None:
-    """当 pit_financials 表补充或更新后清空内存缓存。"""
-    global _PIT_CACHE_BY_CODE
+    """当 pit_financials / daily_basic_pit 表补充或更新后清空内存缓存。"""
+    global _PIT_CACHE_BY_CODE, _DAILY_BASIC_CACHE_BY_CODE
     _PIT_CACHE_BY_CODE = None
+    _DAILY_BASIC_CACHE_BY_CODE = None
+
+
+def _get_daily_basic_cache() -> dict[str, tuple]:
+    """
+    【P0-2】加载并缓存 Tushare daily_basic_pit 全市场每日官方估值与市值序列（numpy 向量化切片，极速 ~10s）：
+    返回 {code: (dates, pb, pe_ttm, total_mv_yi, circ_mv_yi, dv_ttm)}，严格 Point-in-Time，零未来函数。
+    """
+    global _DAILY_BASIC_CACHE_BY_CODE
+    if _DAILY_BASIC_CACHE_BY_CODE is not None:
+        return _DAILY_BASIC_CACHE_BY_CODE
+    df = db.load_daily_basic_pit()
+    cache: dict[str, tuple] = {}
+    if df is not None and not df.empty:
+        codes = df["code"].astype(str).to_numpy()
+        dates = df["date"].astype(str).to_numpy()
+        pb = pd.to_numeric(df["pb"], errors="coerce").to_numpy(dtype=float)
+        pe = pd.to_numeric(df["pe_ttm"], errors="coerce").to_numpy(dtype=float)
+        tmv = pd.to_numeric(df["total_mv"], errors="coerce").to_numpy(dtype=float) / 10000.0
+        cmv = pd.to_numeric(df["circ_mv"], errors="coerce").to_numpy(dtype=float) / 10000.0
+        dv = pd.to_numeric(df["dv_ttm"], errors="coerce").to_numpy(dtype=float)
+        # SQL 已按 code ASC, date ASC 排序，直接按 code 变更点零拷贝切片
+        n = len(codes)
+        if n > 0:
+            chg = np.flatnonzero(codes[1:] != codes[:-1]) + 1
+            starts = np.r_[0, chg]
+            ends = np.r_[chg, n]
+            for s, e in zip(starts, ends):
+                c_k = str(codes[s]).zfill(6)
+                cache[c_k] = (dates[s:e], pb[s:e], pe[s:e], tmv[s:e], cmv[s:e], dv[s:e])
+    _DAILY_BASIC_CACHE_BY_CODE = cache
+    return _DAILY_BASIC_CACHE_BY_CODE
 
 
 def _get_pit_cache() -> dict[str, tuple]:
     """
-    加载并缓存每只股票按公告日 notice_date 排序的历史季报序列（零未来函数）：
-    返回 (nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds)
-      - ann_ocfs / ann_epss: 截至该公告日已披露的最新一份年报(12-31)每股经营现金流与基本EPS（消除Q1~Q3季节性回款误判）
-      - last_deds: 截至该公告日已披露的最新一份中报/年报扣非EPS（识破靠补贴/变卖资产凑正EPS的主业真亏损股）
+    【P0-3】加载并缓存每只股票按公告日 notice_date 排序的历史季报序列（严格 TTM 化，零未来函数）：
+    返回 (nds, rds, roes_ttm, pyoys, ryoys, bpss, ocfs_ttm, ann_ocfs, ann_epss, last_deds_ttm)
+      - roes_ttm: 严格滚动四季度 TTM ROE（彻底消除 5 月 Q1 累计 ROE 误杀 90% 标的的季节断崖）
+      - ocfs_ttm / last_deds_ttm: 严格 TTM 经营现金流与扣非 EPS
     """
     global _PIT_CACHE_BY_CODE
     if _PIT_CACHE_BY_CODE is not None:
@@ -528,7 +556,12 @@ def _get_pit_cache() -> dict[str, tuple]:
         for code, grp in df.groupby("code", sort=False):
             nds = grp["notice_date"].astype(str).to_numpy()
             rds = grp["report_date"].astype(str).to_numpy()
-            roes = pd.to_numeric(grp["roe"], errors="coerce").to_numpy(dtype=float)
+            raw_roes = pd.to_numeric(grp["roe"], errors="coerce").to_numpy(dtype=float)
+            if "roe_ttm" in grp.columns:
+                r_ttm = pd.to_numeric(grp["roe_ttm"], errors="coerce").to_numpy(dtype=float)
+                roes = np.where(np.isfinite(r_ttm), r_ttm, raw_roes)
+            else:
+                roes = raw_roes
             pyoys = pd.to_numeric(grp["profit_yoy"], errors="coerce").clip(-150.0, 350.0).to_numpy(dtype=float)
             ryoys = (
                 pd.to_numeric(grp["rev_yoy"], errors="coerce").clip(-90.0, 250.0).to_numpy(dtype=float)
@@ -536,9 +569,24 @@ def _get_pit_cache() -> dict[str, tuple]:
                 else np.full(len(grp), np.nan)
             )
             bpss = pd.to_numeric(grp["bps"], errors="coerce").to_numpy(dtype=float) if "bps" in grp.columns else np.full(len(grp), np.nan)
-            ocfs = pd.to_numeric(grp["ocf_ps"], errors="coerce").to_numpy(dtype=float) if "ocf_ps" in grp.columns else np.full(len(grp), np.nan)
-            deps = pd.to_numeric(grp["deduct_eps"], errors="coerce").to_numpy(dtype=float) if "deduct_eps" in grp.columns else np.full(len(grp), np.nan)
-            epss = pd.to_numeric(grp["eps"], errors="coerce").to_numpy(dtype=float) if "eps" in grp.columns else np.full(len(grp), np.nan)
+            raw_ocfs = pd.to_numeric(grp["ocf_ps"], errors="coerce").to_numpy(dtype=float) if "ocf_ps" in grp.columns else np.full(len(grp), np.nan)
+            if "ocf_ps_ttm" in grp.columns:
+                o_ttm = pd.to_numeric(grp["ocf_ps_ttm"], errors="coerce").to_numpy(dtype=float)
+                ocfs = np.where(np.isfinite(o_ttm), o_ttm, raw_ocfs)
+            else:
+                ocfs = raw_ocfs
+            raw_deps = pd.to_numeric(grp["deduct_eps"], errors="coerce").to_numpy(dtype=float) if "deduct_eps" in grp.columns else np.full(len(grp), np.nan)
+            if "deduct_eps_ttm" in grp.columns:
+                d_ttm = pd.to_numeric(grp["deduct_eps_ttm"], errors="coerce").to_numpy(dtype=float)
+                deps = np.where(np.isfinite(d_ttm), d_ttm, raw_deps)
+            else:
+                deps = raw_deps
+            raw_epss = pd.to_numeric(grp["eps"], errors="coerce").to_numpy(dtype=float) if "eps" in grp.columns else np.full(len(grp), np.nan)
+            if "eps_ttm" in grp.columns:
+                e_ttm = pd.to_numeric(grp["eps_ttm"], errors="coerce").to_numpy(dtype=float)
+                epss = np.where(np.isfinite(e_ttm), e_ttm, raw_epss)
+            else:
+                epss = raw_epss
 
             m_len = len(grp)
             ann_ocfs = np.full(m_len, np.nan)
@@ -546,7 +594,10 @@ def _get_pit_cache() -> dict[str, tuple]:
             last_deds = np.full(m_len, np.nan)
             cur_ao, cur_ae, cur_ld = np.nan, np.nan, np.nan
             for k in range(m_len):
-                if rds[k].endswith("12-31") and np.isfinite(ocfs[k]):
+                if rds[k].endswith("12-31") and np.isfinite(raw_ocfs[k]):
+                    cur_ao = raw_ocfs[k]
+                    cur_ae = raw_epss[k]
+                elif np.isfinite(ocfs[k]) and not np.isfinite(cur_ao):
                     cur_ao = ocfs[k]
                     cur_ae = epss[k]
                 if np.isfinite(deps[k]):
@@ -554,7 +605,7 @@ def _get_pit_cache() -> dict[str, tuple]:
                 ann_ocfs[k] = cur_ao
                 ann_epss[k] = cur_ae
                 last_deds[k] = cur_ld
-            cache[str(code).zfill(6)] = (nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds)
+            cache[str(code).zfill(6)] = (nds, rds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds)
     _PIT_CACHE_BY_CODE = cache
     return _PIT_CACHE_BY_CODE
 
@@ -695,21 +746,50 @@ def _extended_item_arrays(item: dict) -> dict:
         )
         pv_corr20 = np.clip(pv_corr20, -1.0, 1.0)
 
-        # 5) 历史时点基本面 (Point-in-Time ROE、净利同比、营收同比、PB、盈利收益率 ROE/PB、经营现金流与扣非EPS，严格按 notice_date <= date 对齐，零未来函数)
+        # 5) 【P0-2 + P0-3】历史时点基本面与真实官方估值 (严格按 notice_date <= date 与当日 daily_basic_pit 对齐，零未来函数)
+        code_str = str(item["code"]).zfill(6)
+        dates_str = item["date"].astype(str)
+        raw_close = item["raw_close"] if "raw_close" in item else close
+        adj_f = item["adj_factor"] if "adj_factor" in item else np.ones(n, dtype=float)
+
         pit_roe = np.full(n, np.nan)
         pit_profit_yoy = np.full(n, np.nan)
         pit_rev_yoy = np.full(n, np.nan)
         pit_pb = np.full(n, np.nan)
+        pit_pe_ttm = np.full(n, np.nan)
+        pit_total_mv = np.full(n, np.nan)
+        pit_circ_mv = np.full(n, np.nan)
+        pit_dv_ttm = np.full(n, np.nan)
         roe_pb_yield = np.full(n, np.nan)
         pit_ocf_ps = np.full(n, np.nan)
         pit_annual_ocf_ps = np.full(n, np.nan)
         pit_annual_eps = np.full(n, np.nan)
         pit_deduct_eps = np.full(n, np.nan)
-        pit_entry = _get_pit_cache().get(str(item["code"]).zfill(6))
+
+        # 5a) 优先注入 Tushare daily_basic_pit 官方历史每日 PB / PE_TTM / 总市值(亿) / 流通市值(亿) / 股息率
+        db_entry = _get_daily_basic_cache().get(code_str)
+        if db_entry is not None:
+            b_dates, b_pb, b_pe, b_tmv, b_cmv, b_dv = db_entry
+            if len(b_dates) > 0:
+                b_idx = np.searchsorted(b_dates, dates_str, side="left")
+                in_rng = (b_idx < len(b_dates))
+                matched = np.zeros(n, dtype=bool)
+                if np.any(in_rng):
+                    matched[in_rng] = (b_dates[b_idx[in_rng]] == dates_str[in_rng])
+                if np.any(matched):
+                    m_i = b_idx[matched]
+                    pit_pb[matched] = b_pb[m_i]
+                    pit_pe_ttm[matched] = b_pe[m_i]
+                    pit_total_mv[matched] = b_tmv[m_i]
+                    pit_circ_mv[matched] = b_cmv[m_i]
+                    pit_dv_ttm[matched] = b_dv[m_i]
+
+        # 5b) 注入严格 TTM 化的 PIT 季报序列 (roe_ttm / ocf_ps_ttm / deduct_eps_ttm / bps)
+        pit_entry = _get_pit_cache().get(code_str)
         if pit_entry is not None:
-            nds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds = pit_entry
+            nds, rds, roes, pyoys, ryoys, bpss, ocfs, ann_ocfs, ann_epss, last_deds = pit_entry
             if len(nds) > 0:
-                pos_idx = np.searchsorted(nds, item["date"].astype(str), side="right") - 1
+                pos_idx = np.searchsorted(nds, dates_str, side="right") - 1
                 valid_m = pos_idx >= 0
                 if np.any(valid_m):
                     sel_i = pos_idx[valid_m]
@@ -720,17 +800,32 @@ def _extended_item_arrays(item: dict) -> dict:
                     pit_annual_ocf_ps[valid_m] = ann_ocfs[sel_i]
                     pit_annual_eps[valid_m] = ann_epss[sel_i]
                     pit_deduct_eps[valid_m] = last_deds[sel_i]
-                    bps_sel = bpss[sel_i]
-                    cls_sel = close[valid_m]
-                    ok_pb = np.isfinite(bps_sel) & (bps_sel > 0) & np.isfinite(cls_sel) & (cls_sel > 0)
-                    pb_tmp = np.full(int(np.sum(valid_m)), np.nan)
-                    pb_tmp[ok_pb] = cls_sel[ok_pb] / bps_sel[ok_pb]
-                    pit_pb[valid_m] = pb_tmp
-                    ok_ey = np.isfinite(pit_roe) & np.isfinite(pit_pb) & (pit_pb > 0)
-                    roe_pb_yield[ok_ey] = np.clip(pit_roe[ok_ey] / np.maximum(pit_pb[ok_ey], 0.50), -30.0, 60.0)
+                    # 仅对 daily_basic_pit 缺失的日期，按无未来泄露等比对齐公式 (raw_close*f(t)) / (bps*f(report_date)) 回退补全 PB
+                    need_pb_fb = valid_m & (~np.isfinite(pit_pb) | (pit_pb <= 0))
+                    if np.any(need_pb_fb):
+                        fb_sel = pos_idx[need_pb_fb]
+                        bps_sel = bpss[fb_sel]
+                        rd_sel = rds[fb_sel]
+                        r_bar_idx = np.clip(np.searchsorted(dates_str, rd_sel, side="right") - 1, 0, n - 1)
+                        f_rep = adj_f[r_bar_idx]
+                        f_cur = adj_f[need_pb_fb]
+                        rc_cur = raw_close[need_pb_fb]
+                        ok_pb = (
+                            np.isfinite(bps_sel) & (bps_sel > 0)
+                            & np.isfinite(rc_cur) & (rc_cur > 0)
+                            & np.isfinite(f_rep) & (f_rep > 0)
+                            & np.isfinite(f_cur) & (f_cur > 0)
+                        )
+                        pb_fb = np.full(int(np.sum(need_pb_fb)), np.nan)
+                        pb_fb[ok_pb] = (rc_cur[ok_pb] * f_cur[ok_pb]) / (bps_sel[ok_pb] * f_rep[ok_pb])
+                        pit_pb[need_pb_fb] = pb_fb
+
+        ok_ey = np.isfinite(pit_roe) & np.isfinite(pit_pb) & (pit_pb > 0)
+        roe_pb_yield[ok_ey] = np.clip(pit_roe[ok_ey] / np.maximum(pit_pb[ok_ey], 0.50), -30.0, 60.0)
 
         mom10 = c_ser.pct_change(10).to_numpy()
-        amt20_yuan = pd.Series(close * vol).rolling(20, min_periods=10).mean().to_numpy()
+        amt_series = item["amount"] if ("amount" in item and np.nanmax(item["amount"]) > 0) else (close * vol)
+        amt20_yuan = pd.Series(amt_series).rolling(20, min_periods=10).mean().to_numpy()
 
     ext = {
         **feat,
@@ -764,6 +859,10 @@ def _extended_item_arrays(item: dict) -> dict:
         "pit_profit_yoy": pit_profit_yoy,
         "pit_rev_yoy": pit_rev_yoy,
         "pit_pb": pit_pb,
+        "pit_pe_ttm": pit_pe_ttm,
+        "pit_total_mv": pit_total_mv,
+        "pit_circ_mv": pit_circ_mv,
+        "pit_dv_ttm": pit_dv_ttm,
         "roe_pb_yield": roe_pb_yield,
         "pit_ocf_ps": pit_ocf_ps,
         "pit_annual_ocf_ps": pit_annual_ocf_ps,
@@ -833,10 +932,22 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
     outcome = np.zeros(m, dtype=int)
     hold_days = np.full(m, H, dtype=int)
 
+    is_delisted_item = (str(item.get("list_status") or "") == "D") or bool(item.get("delist_date"))
     for step in range(1, H + 1):
         if not np.any(active):
             break
-        bar_idx = entry + step
+        raw_bar = entry + step
+        # 【P0-5 退市强平】：若已退市股票在持有期内耗尽最后一个交易日，按末日收盘价施以 -10% 流动性折价强平
+        hit_delist = active & (raw_bar >= n_tot)
+        if np.any(hit_delist):
+            last_c = close[n_tot - 1]
+            exit_price[hit_delist] = last_c * (0.90 if is_delisted_item else 1.0)
+            outcome[hit_delist] = -1
+            hold_days[hit_delist] = np.maximum(1, (n_tot - 1) - entry[hit_delist])
+            active[hit_delist] = False
+            if not np.any(active):
+                break
+        bar_idx = np.minimum(raw_bar, n_tot - 1)
         o_s = open_[bar_idx]
         h_s = high[bar_idx]
         l_s = low[bar_idx]
@@ -896,8 +1007,12 @@ def _compute_triple_barrier_for_item(item: dict, idx_arr: np.ndarray, horizon: i
                         break
             if not np.isfinite(settled_p):
                 last_c = close[n_tot - 1]
-                settled_p = last_c if (np.isfinite(last_c) and last_c > 0) else open_[base_x]
-                settled_hd = int(n_tot - 1 - entry[k_pos])
+                settled_p = (
+                    last_c * (0.90 if is_delisted_item else 1.0)
+                    if (np.isfinite(last_c) and last_c > 0)
+                    else open_[min(base_x, n_tot - 1)]
+                )
+                settled_hd = max(1, int(n_tot - 1 - entry[k_pos]))
             exit_price[k_pos] = settled_p
             outcome[k_pos] = -1 if settled_p <= sl_price[k_pos] else 0
             hold_days[k_pos] = settled_hd
@@ -1108,6 +1223,7 @@ def _build_rich_panel(
         "dist_ma20", "dist_ma60", "dist_ma120",
         "high20_prev", "day_intra", "atr14", "atr_pct", "amt20_yuan",
         "pit_ocf_ps", "pit_annual_ocf_ps", "pit_annual_eps", "pit_deduct_eps",
+        "pit_pe_ttm", "pit_total_mv", "pit_circ_mv", "pit_dv_ttm",
     )
     for item in prepared:
         if "high" not in item:
@@ -1155,17 +1271,24 @@ def _build_rich_panel(
     else:
         raw["_is_off_day"] = (raw["regime"].astype(str) == REGIME_BULL)
 
-    # 计算固定持有期净收益 net_ret 与三重屏障实战净收益 tb_net_ret
+    # 【P0-4 保守冲击滑点 + 双边费用】计算固定持有期净收益 net_ret 与三重屏障实战净收益 tb_net_ret
+    # 单边冲击滑点：正常大中盘 15 bps (0.15%)，小微盘 (总市值<50亿 或 20日均额<1亿) 20 bps (0.20%)
     filled_mask = (raw["block"] == "ok") & raw["fwd_ret"].notna()
     net_arr = np.full(len(raw), np.nan)
     tb_net_arr = np.full(len(raw), np.nan)
     if filled_mask.any():
         sub = raw.loc[filled_mask]
         stamp = np.where(sub["exit_date"].astype(str) < proto.STAMP_DATE, proto.STAMP_BEFORE, proto.STAMP_AFTER)
+        tmv_s = sub["pit_total_mv"].to_numpy(dtype=float) if "pit_total_mv" in sub.columns else np.full(len(sub), np.nan)
+        amt_s = sub["amt20_yuan"].to_numpy(dtype=float) if "amt20_yuan" in sub.columns else np.full(len(sub), np.nan)
+        is_small = ((np.isfinite(tmv_s) & (tmv_s < 50.0)) | (np.isfinite(amt_s) & (amt_s < 1.0e8)))
+        slip_1w = np.where(is_small, 0.0020, 0.0015)
+        buy_cost = proto.COMMISSION + slip_1w
+        sell_cost = proto.COMMISSION + stamp + slip_1w
         gross = sub["fwd_ret"].to_numpy(dtype=float)
         tb_g = sub["tb_ret"].to_numpy(dtype=float)
-        net_vals = (1.0 + gross) * (1.0 - proto.COMMISSION - stamp) / (1.0 + proto.COMMISSION) - 1.0
-        tb_net_vals = (1.0 + tb_g) * (1.0 - proto.COMMISSION - stamp) / (1.0 + proto.COMMISSION) - 1.0
+        net_vals = (1.0 + gross) * (1.0 - sell_cost) / (1.0 + buy_cost) - 1.0
+        tb_net_vals = (1.0 + tb_g) * (1.0 - sell_cost) / (1.0 + buy_cost) - 1.0
         net_arr[filled_mask.to_numpy()] = net_vals
         tb_net_arr[filled_mask.to_numpy()] = tb_net_vals
     raw["net_ret"] = net_arr
@@ -2004,7 +2127,14 @@ def select_strategy_candidates(day_df: pd.DataFrame, strat_key: str, top_k: int 
         else:
             return pd.DataFrame()
 
-    mask = mask & np.isfinite(score)
+    # 【P0-5 严格时点可交易性防雷】：在信号日剔除历史 ST/*ST/退市整理、上市不足 60 个交易日次新股、不复权价 < 2.0 元低价仙股
+    # 注意：若买入时正常但持有期间戴帽或退市，依然严格留在持仓中承受完整亏损，零事后过滤！
+    is_st_sig = df["is_st"].to_numpy(dtype=bool) if "is_st" in df.columns else np.zeros(len(df), dtype=bool)
+    days_l_sig = df["days_listed"].to_numpy(dtype=float) if "days_listed" in df.columns else np.full(len(df), 500.0)
+    raw_c_sig = df["raw_close"].to_numpy(dtype=float) if "raw_close" in df.columns else close
+    pit_tradable_ok = (~is_st_sig) & (days_l_sig >= 60.0) & np.isfinite(raw_c_sig) & (raw_c_sig >= 2.00)
+
+    mask = mask & pit_tradable_ok & np.isfinite(score)
     if not np.any(mask):
         return pd.DataFrame()
     sub = df.loc[mask].copy()
@@ -2284,6 +2414,111 @@ def evaluate_all_strategies(train_df: pd.DataFrame, test_df: pd.DataFrame, horiz
     return results
 
 
+def _load_real_benchmarks_daily(cal_dates: list[str]) -> dict[str, dict]:
+    """
+    【P0-4】加载四大真实可交易/全收益基准的精确日频净值（与组合完全对齐同一交易日历 cal_dates）：
+      - hs300  : 沪深300 ETF (510300 含息复权，缺失早段用 sh000300 拼接)
+      - zz500  : 中证500 ETF (510500 含息复权，缺失早段用 sh000905 拼接)
+      - zz1000 : 中证1000 ETF (512100 含息复权，2016-11 上市前用 sh000852 拼接)
+      - hldb   : 红利低波 ETF (512890 含息复权，2019-01 上市前用 csiH30269 红利低波全收益指数拼接)
+    """
+    if not cal_dates:
+        return {}
+    specs = [
+        ("hs300", "沪深300(510300)", "510300", "sh000300"),
+        ("zz500", "中证500(510500)", "510500", "sh000905"),
+        ("zz1000", "中证1000(512100)", "512100", "sh000852"),
+        ("hldb", "红利低波(512890/H30269)", "512890", "csiH30269"),
+    ]
+    out: dict[str, dict] = {}
+    with db.get_conn() as conn:
+        for key, label, etf_code, idx_code in specs:
+            etf_map = {
+                str(d): float(c)
+                for d, c in conn.execute(
+                    "SELECT date, close FROM daily_kline WHERE code=? AND close > 0 ORDER BY date ASC",
+                    (etf_code,),
+                ).fetchall()
+            }
+            idx_map = {
+                str(d): float(c)
+                for d, c in conn.execute(
+                    "SELECT date, close FROM index_kline WHERE code=? AND close > 0 ORDER BY date ASC",
+                    (idx_code,),
+                ).fetchall()
+            }
+            # 拼接无跳空日频收益链：ETF 上市且连续两日有数据时优先用 ETF 含息日收益，否则回退对应全收益/价格指数日收益
+            nav = np.ones(len(cal_dates), dtype=float)
+            prev_e = etf_map.get(cal_dates[0])
+            prev_i = idx_map.get(cal_dates[0])
+            for t in range(1, len(cal_dates)):
+                d_t = cal_dates[t]
+                cur_e = etf_map.get(d_t)
+                cur_i = idx_map.get(d_t)
+                r_t = 0.0
+                if cur_e is not None and prev_e is not None and prev_e > 0:
+                    r_t = cur_e / prev_e - 1.0
+                elif cur_i is not None and prev_i is not None and prev_i > 0:
+                    r_t = cur_i / prev_i - 1.0
+                nav[t] = nav[t - 1] * (1.0 + r_t)
+                if cur_e is not None and cur_e > 0:
+                    prev_e = cur_e
+                if cur_i is not None and cur_i > 0:
+                    prev_i = cur_i
+            out[key] = {"name": label, "nav": nav}
+    return out
+
+
+def _daily_perf_summary(
+    nav_arr: np.ndarray,
+    rf_annual: float = 0.02,
+    traded_notional: Optional[np.ndarray] = None,
+    cash_ratio: Optional[np.ndarray] = None,
+    delisted_hits: int = 0,
+) -> dict:
+    """【P0-4】基于严格逐日盯市日频净值序列 nav_arr 计算无失真年化收益、年化波动、含2%无风险利率夏普、最大回撤、卡玛与双边换手率。"""
+    if nav_arr is None or len(nav_arr) < 2:
+        return {
+            "tot_ret": 0.0, "cagr": 0.0, "ann_vol": 0.0, "max_dd": 0.0,
+            "sharpe": 0.0, "calmar": 0.0, "ann_turnover": 0.0,
+            "avg_cash_pct": 0.0, "delisted_hits": int(delisted_hits), "n_days": 0,
+        }
+    nav = np.asarray(nav_arr, dtype=float)
+    base = float(nav[0]) if nav[0] > 0 else 1.0
+    norm = nav / base
+    r_d = norm[1:] / np.maximum(norm[:-1], 1e-12) - 1.0
+    n_days = int(len(r_d))
+    tot = float(norm[-1] - 1.0)
+    yrs = max(0.25, n_days / 244.0)
+    cagr = float(norm[-1] ** (1.0 / yrs) - 1.0) if norm[-1] > 0 else -0.99
+    sd_d = float(np.std(r_d, ddof=1)) if n_days > 1 else 0.0
+    ann_vol = sd_d * float(np.sqrt(244.0))
+    rf_d = float(rf_annual) / 244.0
+    sharpe = float(((float(np.mean(r_d)) - rf_d) / sd_d) * np.sqrt(244.0)) if sd_d > 1e-8 else 0.0
+    peaks = np.maximum.accumulate(norm)
+    dd = (norm - peaks) / np.maximum(peaks, 1e-12)
+    mdd = float(np.min(dd))
+    calmar = float(cagr / abs(mdd)) if abs(mdd) > 1e-4 else 0.0
+    ann_turn = 0.0
+    if traded_notional is not None and len(traded_notional) == len(nav):
+        avg_nav = float(np.mean(nav))
+        if avg_nav > 1e-9:
+            ann_turn = float(np.sum(traded_notional) / avg_nav / yrs)
+    avg_cash = float(np.mean(cash_ratio)) if (cash_ratio is not None and len(cash_ratio) > 0) else 0.0
+    return {
+        "tot_ret": round(tot, 4),
+        "cagr": round(cagr, 4),
+        "ann_vol": round(ann_vol, 4),
+        "max_dd": round(mdd, 4),
+        "sharpe": round(sharpe, 2),
+        "calmar": round(calmar, 2),
+        "ann_turnover": round(ann_turn, 2),
+        "avg_cash_pct": round(avg_cash, 4),
+        "delisted_hits": int(delisted_hits),
+        "n_days": n_days,
+    }
+
+
 def build_portfolio_curves_and_tearsheet(
     rich_panel: pd.DataFrame,
     strat_evals: list[dict],
@@ -2291,17 +2526,17 @@ def build_portfolio_curves_and_tearsheet(
     prepared: Optional[list[dict]] = None,
 ) -> dict:
     """
-    【模块 3 · 修复 R05】：构建 2021~2026 真实重叠批次 + 逐日盯市 (Daily Mark-to-Market) 组合净值曲线、
-    日频水下回撤序列 (Daily Drawdown)、夏普比率 (Sharpe)、卡玛比率 (Calmar) 与分年度归因统计表。
-    核心改进：
-      - 严格维护 overlap_k 个滚动資金槽位 (Tranches)，每个槽位在入场日按 open 买入，持仓期间每日按 close 逐日盯市估值，
-        触及三重屏障止盈/止损提前离场后资金转为现金直至该槽位下一调仓日（绝不提前挪用未来现金或隐瞒持仓期中间回撤）；
-      - 同时输出『调仓周期序列』与『日频逐日盯市最大回撤 (daily_max_dd)』。
+    【P0-4 机构级严格逐日盯市 (Daily Mark-to-Market) 组合回测引擎】：
+      1) 彻底废除旧版 (1+r)**(1/K) 重叠平滑失真！维护 K=overlap_k 个真实子资金槽位，
+         每个交易日按真实开盘买/卖（含 15bps/20bps 单边冲击滑点 + 2.5bps 佣金 + 历史分段印花税）、
+         涨停开盘买不进（留现金绝不事后重配）、跌停/停牌顺延、退市股末日 -10% 强平折价，
+         每日收盘按真实持仓股数 × 当日收盘价计算严格日频净值 NAV[t] 与日收益 r[t] = NAV[t]/NAV[t-1] - 1；
+      2) 真实日频波动率 ann_vol、含 2% 无风险利率夏普 Sharpe、真实日频最大回撤 MaxDD、卡玛与双边年化换手率；
+      3) 同步输出 全市场等权日频基准 + 四大真实基准（沪深300 510300 / 中证500 510500 / 中证1000 512100 / 红利低波 512890·H30269）。
     """
     if rich_panel is None or rich_panel.empty:
         return {}
 
-    # 选取验证选优窗排名前 2 的非对照策略作为组合代表；V4.0 60日周期优先使用 liquid_value_lowvol_blend 独立代表，120日保留双核心组合
     if int(horizon) == 60 and any(sp["key"] == "liquid_value_lowvol_blend" for sp in get_strategy_specs(horizon)):
         top_specs = [next(sp for sp in get_strategy_specs(horizon) if sp["key"] == "liquid_value_lowvol_blend")]
     else:
@@ -2313,89 +2548,97 @@ def build_portfolio_curves_and_tearsheet(
     if not top_specs:
         top_specs = get_strategy_specs(horizon)[:1]
     use_uncapped_hold = any(sp["key"] == "liquid_value_lowvol_blend" for sp in top_specs)
+    allow_n = any(sp["allow_neutral"] for sp in top_specs)
 
     step = 10 if int(horizon) <= 20 else 20
-    periods_per_yr = 244.0 / float(step)
     overlap_k = int(max(1, round(float(horizon) / float(step))))
+    sl_mult, tp_mult, _ = TB_PARAMS.get(int(horizon), (1.8, 2.7, 0.01))
 
-    # 构建单股日线快速索引以计算持仓期内的逐日盯市路径回撤
-    code_bar_map: dict[str, tuple[np.ndarray, np.ndarray, dict[str, int]]] = {}
+    # 1) 构建全样本连续交易日历 cal_dates（优先取官方 sh000300 指数日历）
+    sig_dates_all = sorted(rich_panel["date"].astype(str).unique())
+    if not sig_dates_all:
+        return {}
+    first_sig_d = sig_dates_all[0]
+    with db.get_conn() as conn:
+        idx_dates = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT date FROM index_kline WHERE code='sh000300' AND date >= ? ORDER BY date ASC",
+                (first_sig_d,),
+            ).fetchall()
+        ]
+    if len(idx_dates) < 30 and prepared:
+        idx_dates = sorted({str(d) for it in prepared for d in it["date"] if str(d) >= first_sig_d})
+    if len(idx_dates) < 5:
+        return {}
+    cal_dates = idx_dates
+    cal_pos = {d: i for i, d in enumerate(cal_dates)}
+    T = len(cal_dates)
+
+    # 2) 构建逐股日线高速索引 + 向量化计算真实全市场等权日频基准 (零平滑、含退市股、剔除当日ST)
+    stock_map: dict[str, dict] = {}
+    eqw_sum = np.zeros(T, dtype=float)
+    eqw_cnt = np.zeros(T, dtype=np.int32)
     if prepared:
         for it in prepared:
             c_str = str(it["code"]).zfill(6)
             d_arr = it["date"]
-            code_bar_map[c_str] = (
-                it["open"],
-                it["close"],
-                {str(d): i for i, d in enumerate(d_arr)},
-            )
+            c_arr = it["close"]
+            o_arr = it["open"]
+            h_arr = it["high"]
+            l_arr = it["low"]
+            v_arr = it["volume"]
+            st_arr = it["is_st"] if "is_st" in it else np.zeros(len(d_arr), dtype=bool)
+            lim_arr = proto.limit_ratio_array(c_str, d_arr)
+            d_loc = {str(d): idx for idx, d in enumerate(d_arr)}
+            is_del = (str(it.get("list_status") or "") == "D") or bool(it.get("delist_date"))
+            stock_map[c_str] = {
+                "open": o_arr,
+                "high": h_arr,
+                "low": l_arr,
+                "close": c_arr,
+                "volume": v_arr,
+                "limit": lim_arr,
+                "loc": d_loc,
+                "is_delisted": is_del,
+                "last_date": str(d_arr[-1]) if len(d_arr) > 0 else "",
+            }
+            # 累加真实全市场等权日频收益 (t >= 1)
+            if len(d_arr) >= 2:
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    d_ret = c_arr[1:] / c_arr[:-1] - 1.0
+                ok_r = (
+                    np.isfinite(d_ret)
+                    & (np.abs(d_ret) <= proto.BREAK_ABS)
+                    & (v_arr[1:] > 0)
+                    & (~st_arr[:-1])
+                )
+                if np.any(ok_r):
+                    valid_idx = np.where(ok_r)[0] + 1
+                    for bi in valid_idx:
+                        cp = cal_pos.get(str(d_arr[bi]))
+                        if cp is not None and cp >= 1:
+                            eqw_sum[cp] += float(d_ret[bi - 1])
+                            eqw_cnt[cp] += 1
 
-    dates = []
-    eq_gated = [1.0]
-    eq_raw = [1.0]
-    eq_bench = [1.0]
-    ret_gated_list = []
-    ret_raw_list = []
-    ret_bench_list = []
-    yr_buckets: dict[str, dict[str, list[float]]] = {}
+    bench_nav_daily = np.ones(T, dtype=float)
+    for t in range(1, T):
+        r_eqw = (eqw_sum[t] / float(eqw_cnt[t])) if eqw_cnt[t] > 0 else 0.0
+        bench_nav_daily[t] = bench_nav_daily[t - 1] * (1.0 + r_eqw)
 
-    # 维护 overlap_k 个滚动资金槽位 (Tranches) 的真实在途批次收益与日频最小净值点
-    active_cohorts_gated: list[tuple[int, float, float]] = []  # (remaining_steps, step_ret, intra_step_min_rel)
-    active_cohorts_raw: list[tuple[int, float, float]] = []
-    active_cohorts_bench: list[tuple[int, float]] = []
-    daily_Worst_eq_gated = 1.0
-    daily_peak_eq_gated = 1.0
-    daily_max_dd_gated = 0.0
-    oos_daily_peak_g = 1.0
-    oos_daily_max_dd_g = 0.0
-
+    # 3) 逐个调仓信号日预选股票，绑定到次交易日开盘入场日程 (entry_idx = sig_cal_idx + 1)
+    rebal_events: dict[int, dict] = {}
+    rebal_sig_dates: list[str] = []
+    rebal_order = 0
     for d, g in rich_panel.groupby("date", sort=True):
+        d_str = str(d)
+        sp_idx = cal_pos.get(d_str)
+        if sp_idx is None or sp_idx + 1 >= T:
+            continue
         filled_all = g.loc[(g["block"] == "ok") & g["fwd_ret"].notna() & g["tb_net_ret"].notna()]
         if len(filled_all) < proto.MIN_NAMES:
             continue
-
         reg = str(g["regime"].iloc[0])
-        b_cohort_ret = float(filled_all["net_ret"].mean())
-
-        pick_frames = []
-        allow_n = any(sp["allow_neutral"] for sp in top_specs)
-        for sp in top_specs:
-            cands = select_strategy_candidates(g, sp["key"], top_k=10)
-            if not cands.empty:
-                pick_frames.append(cands)
-        intra_min_rel = 0.0
-        if pick_frames:
-            comb = pd.concat(pick_frames, ignore_index=True).drop_duplicates("code")
-            ret_col = "net_ret" if use_uncapped_hold else "tb_net_ret"
-            filled_p = comb.loc[comb[ret_col].notna()]
-            if not filled_p.empty:
-                raw_cohort_ret = float(filled_p[ret_col].mean())
-                # 计算该批次持仓在 step 天内的逐日盯市最深浮亏比例
-                if code_bar_map:
-                    path_rels = []
-                    for r_row in filled_p.itertuples(index=False):
-                        c_k = str(r_row.code).zfill(6)
-                        b_info = code_bar_map.get(c_k)
-                        if not b_info:
-                            continue
-                        o_arr, c_arr, d_loc = b_info
-                        s_idx = d_loc.get(str(d))
-                        if s_idx is None or s_idx + 2 >= len(c_arr):
-                            continue
-                        e_open = float(o_arr[s_idx + 1])
-                        hd = step if use_uncapped_hold else max(1, min(int(getattr(r_row, "tb_hold", step) or step), step))
-                        if e_open > 0:
-                            sub_c = c_arr[s_idx + 1 : min(len(c_arr), s_idx + 1 + hd)]
-                            if len(sub_c) > 0:
-                                path_rels.append(float(np.min(sub_c) / e_open - 1.0))
-                    if path_rels:
-                        intra_min_rel = min(0.0, float(np.mean(path_rels)))
-            else:
-                raw_cohort_ret = 0.0
-        else:
-            raw_cohort_ret = 0.0
-
-        # 市场闸门仓位控制：60日液态双因子核心全天候满仓运作(黄灯也维持1.0，红灯才空仓)；常规策略黄灯半仓
         if reg == REGIME_BULL:
             pos_w = 1.0
         elif reg == REGIME_NEUTRAL and allow_n:
@@ -2403,135 +2646,283 @@ def build_portfolio_curves_and_tearsheet(
         else:
             pos_w = 0.0
 
-        # 将 H 期批次收益按实际在途步数分摊到 overlap_k 个滚动资金槽位（剩余槽位为现金 0 收益）
-        step_r_raw = (1.0 + raw_cohort_ret) ** (1.0 / overlap_k) - 1.0 if raw_cohort_ret > -0.99 else -0.5
-        step_r_gated = step_r_raw * pos_w
-        step_r_bench = (1.0 + b_cohort_ret) ** (1.0 / overlap_k) - 1.0 if b_cohort_ret > -0.99 else -0.5
+        pick_frames = []
+        for sp in top_specs:
+            cands = select_strategy_candidates(g, sp["key"], top_k=10)
+            if not cands.empty:
+                pick_frames.append(cands)
+        picks: list[dict] = []
+        if pick_frames:
+            comb = pd.concat(pick_frames, ignore_index=True).drop_duplicates("code")
+            for row in comb.itertuples(index=False):
+                c_k = str(row.code).zfill(6)
+                tmv_v = getattr(row, "pit_total_mv", np.nan)
+                amt_v = getattr(row, "amt20_yuan", np.nan)
+                atr_v = getattr(row, "atr14", np.nan)
+                is_sm = (
+                    (tmv_v is not None and np.isfinite(tmv_v) and float(tmv_v) < 50.0)
+                    or (amt_v is not None and np.isfinite(amt_v) and float(amt_v) < 1.0e8)
+                )
+                picks.append({
+                    "code": c_k,
+                    "atr14": float(atr_v) if (atr_v is not None and np.isfinite(atr_v) and float(atr_v) > 0) else 0.0,
+                    "slip_1w": 0.0020 if is_sm else 0.0015,
+                })
+        entry_idx = sp_idx + 1
+        planned_exit_idx = min(T - 1, entry_idx + int(horizon))
+        rebal_events[entry_idx] = {
+            "sig_date": d_str,
+            "slot": rebal_order % overlap_k,
+            "pos_w": pos_w,
+            "picks": picks,
+            "planned_exit_idx": planned_exit_idx,
+        }
+        rebal_sig_dates.append(d_str)
+        rebal_order += 1
 
-        active_cohorts_gated = [(rem - 1, sr, im) for (rem, sr, im) in active_cohorts_gated if rem > 1]
-        active_cohorts_raw = [(rem - 1, sr, im) for (rem, sr, im) in active_cohorts_raw if rem > 1]
-        active_cohorts_bench = [(rem - 1, sr) for (rem, sr) in active_cohorts_bench if rem > 1]
-
-        active_cohorts_gated.append((overlap_k, step_r_gated, intra_min_rel * pos_w))
-        active_cohorts_raw.append((overlap_k, step_r_raw, intra_min_rel))
-        active_cohorts_bench.append((overlap_k, step_r_bench))
-
-        # 组合当期真实收益率 = 所有在途槽位收益之和 / 总槽位数 overlap_k (未满槽位自然保留为现金)
-        gated_ret = sum(sr for _, sr, _ in active_cohorts_gated) / float(overlap_k)
-        raw_ret = sum(sr for _, sr, _ in active_cohorts_raw) / float(overlap_k)
-        b_ret = sum(sr for _, sr in active_cohorts_bench) / float(overlap_k)
-        intra_dip_g = sum(im for _, _, im in active_cohorts_gated) / float(overlap_k)
-
-        prev_eq_g = eq_gated[-1]
-        intra_low_eq_g = prev_eq_g * (1.0 + min(gated_ret, intra_dip_g))
-        new_eq_g = prev_eq_g * (1.0 + gated_ret)
-        daily_peak_eq_gated = max(daily_peak_eq_gated, prev_eq_g, new_eq_g)
-        daily_max_dd_gated = min(daily_max_dd_gated, (intra_low_eq_g - daily_peak_eq_gated) / daily_peak_eq_gated)
-        if str(d) > proto.TRAIN_END:
-            oos_daily_peak_g = max(oos_daily_peak_g, prev_eq_g, new_eq_g)
-            oos_daily_max_dd_g = min(oos_daily_max_dd_g, (intra_low_eq_g - oos_daily_peak_g) / oos_daily_peak_g)
-
-        dates.append(str(d))
-        ret_gated_list.append(gated_ret)
-        ret_raw_list.append(raw_ret)
-        ret_bench_list.append(b_ret)
-
-        eq_gated.append(new_eq_g)
-        eq_raw.append(eq_raw[-1] * (1.0 + raw_ret))
-        eq_bench.append(eq_bench[-1] * (1.0 + b_ret))
-
-        yr = str(d)[:4]
-        yb = yr_buckets.setdefault(yr, {"gated": [], "raw": [], "bench": []})
-        yb["gated"].append(gated_ret)
-        yb["raw"].append(raw_ret)
-        yb["bench"].append(b_ret)
-
-    if not dates:
+    if not rebal_events:
         return {}
 
-    eq_g = np.asarray(eq_gated[1:], dtype=float)
-    eq_r = np.asarray(eq_raw[1:], dtype=float)
-    eq_b = np.asarray(eq_bench[1:], dtype=float)
+    # 4) 核心逐日盯市真实账户模拟引擎（支持 gated 与 raw 两种模式）
+    def _run_daily_mtm(gated_mode: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+        slot_cash = [1.0 / float(overlap_k)] * overlap_k
+        active_lots: list[dict] = []
+        nav = np.ones(T, dtype=float)
+        traded_notional = np.zeros(T, dtype=float)
+        cash_ratio = np.ones(T, dtype=float)
+        delisted_hits = 0
 
-    def _dd_series(eq_arr: np.ndarray) -> np.ndarray:
-        peaks = np.maximum.accumulate(np.maximum(1.0, eq_arr))
-        return (eq_arr - peaks) / peaks
+        for t in range(T):
+            d_t = cal_dates[t]
+            stamp_t = proto.STAMP_BEFORE if d_t < proto.STAMP_DATE else proto.STAMP_AFTER
+            ev = rebal_events.get(t)
 
-    dd_g = _dd_series(eq_g)
-    dd_r = _dd_series(eq_r)
-    dd_b = _dd_series(eq_b)
+            # 4a) 早盘开盘卖出：到期批次、被新批次接管的同槽位旧持仓、或触及退市末日强制平仓
+            next_lots: list[dict] = []
+            for lot in active_lots:
+                st_info = stock_map.get(lot["code"])
+                b_idx = st_info["loc"].get(d_t) if st_info else None
+                must_delist = bool(st_info and st_info["is_delisted"] and d_t >= st_info["last_date"])
+                due_exit = (t >= lot["planned_exit_idx"]) or (ev is not None and lot["slot"] == ev["slot"])
+                if must_delist:
+                    if b_idx is not None and st_info["close"][b_idx] > 0:
+                        lot["last_close"] = float(st_info["close"][b_idx])
+                    # 退市最后交易日强平：额外施加 -10% 退市流动性折价
+                    exec_px = lot["last_close"] * 0.90 * (1.0 - lot["slip_1w"])
+                    gross_proc = lot["shares"] * exec_px
+                    net_proc = gross_proc * (1.0 - proto.COMMISSION - stamp_t)
+                    slot_cash[lot["slot"]] += net_proc
+                    traded_notional[t] += gross_proc
+                    delisted_hits += 1
+                    continue
+                if due_exit and st_info is not None and b_idx is not None:
+                    v_b = float(st_info["volume"][b_idx])
+                    o_b = float(st_info["open"][b_idx])
+                    pc_b = float(st_info["close"][b_idx - 1]) if b_idx > 0 else o_b
+                    lim_b = float(st_info["limit"][b_idx])
+                    is_lim_dn = (pc_b > 0) and ((o_b / pc_b - 1.0) <= -(lim_b - proto.LIMIT_EPS))
+                    if v_b > 0 and o_b > 0 and (not is_lim_dn):
+                        exec_px = o_b * (1.0 - lot["slip_1w"])
+                        gross_proc = lot["shares"] * exec_px
+                        net_proc = gross_proc * (1.0 - proto.COMMISSION - stamp_t)
+                        slot_cash[lot["slot"]] += net_proc
+                        traded_notional[t] += gross_proc
+                        continue
+                next_lots.append(lot)
+            active_lots = next_lots
 
-    def _perf_summary(rets: list[float], eq_arr: np.ndarray, dd_arr: np.ndarray) -> dict:
-        r_arr = np.asarray(rets, dtype=float)
-        n_p = len(r_arr)
-        if n_p == 0:
-            return {"tot_ret": 0.0, "cagr": 0.0, "max_dd": 0.0, "sharpe": 0.0, "calmar": 0.0}
-        tot = float(eq_arr[-1] - 1.0)
-        yrs = max(0.5, n_p / periods_per_yr)
-        cagr = float(eq_arr[-1] ** (1.0 / yrs) - 1.0) if eq_arr[-1] > 0 else -0.99
-        mdd = float(np.min(dd_arr))
-        sd = float(np.std(r_arr, ddof=1)) if n_p > 1 else 0.0
-        sharpe = float((np.mean(r_arr) / sd) * np.sqrt(periods_per_yr)) if sd > 1e-6 else 0.0
-        calmar = float(cagr / abs(mdd)) if abs(mdd) > 1e-4 else 0.0
-        return {
-            "tot_ret": round(tot, 4),
-            "cagr": round(cagr, 4),
-            "max_dd": round(mdd, 4),
-            "sharpe": round(sharpe, 2),
-            "calmar": round(calmar, 2),
+            # 4b) 早盘开盘建仓：仅使用本槽位当前真实可用现金，开盘一字涨停或停牌者留现金绝不事后重配
+            if ev is not None and ev["picks"]:
+                slot_i = ev["slot"]
+                eff_w = ev["pos_w"] if gated_mode else 1.0
+                avail_cash = slot_cash[slot_i]
+                target_budget = avail_cash * eff_w
+                if target_budget > 1e-6:
+                    per_alloc = target_budget / float(len(ev["picks"]))
+                    for pk in ev["picks"]:
+                        st_info = stock_map.get(pk["code"])
+                        if st_info is None:
+                            continue
+                        b_idx = st_info["loc"].get(d_t)
+                        if b_idx is None:
+                            continue
+                        v_b = float(st_info["volume"][b_idx])
+                        o_b = float(st_info["open"][b_idx])
+                        pc_b = float(st_info["close"][b_idx - 1]) if b_idx > 0 else o_b
+                        lim_b = float(st_info["limit"][b_idx])
+                        if v_b <= 0 or o_b <= 0 or pc_b <= 0:
+                            continue
+                        # 一字涨停开盘买不进 -> 资金保留为现金
+                        if (o_b / pc_b - 1.0) >= (lim_b - proto.LIMIT_EPS):
+                            continue
+                        slip = pk["slip_1w"]
+                        exec_buy = o_b * (1.0 + slip)
+                        shares = per_alloc / (exec_buy * (1.0 + proto.COMMISSION))
+                        slot_cash[slot_i] -= per_alloc
+                        traded_notional[t] += per_alloc
+                        atr_v = pk["atr14"]
+                        sl_p = (o_b - sl_mult * atr_v) if (not use_uncapped_hold and atr_v > 0) else 0.0
+                        tp_p = (o_b + tp_mult * atr_v) if (not use_uncapped_hold and atr_v > 0) else 0.0
+                        active_lots.append({
+                            "code": pk["code"],
+                            "slot": slot_i,
+                            "shares": shares,
+                            "planned_exit_idx": ev["planned_exit_idx"],
+                            "sl_price": sl_p,
+                            "tp_price": tp_p,
+                            "slip_1w": slip,
+                            "entry_t": t,
+                            "last_close": float(st_info["close"][b_idx]) if st_info["close"][b_idx] > 0 else o_b,
+                        })
+
+            # 4c) 盘中三重屏障止损/止盈检查（仅适用于非 uncapped 策略，T+1 起生效，保守先验止损）
+            if (not use_uncapped_hold) and active_lots:
+                survivors: list[dict] = []
+                for lot in active_lots:
+                    if t <= lot["entry_t"] or (lot["sl_price"] <= 0 and lot["tp_price"] <= 0):
+                        survivors.append(lot)
+                        continue
+                    st_info = stock_map.get(lot["code"])
+                    b_idx = st_info["loc"].get(d_t) if st_info else None
+                    if st_info is None or b_idx is None or st_info["volume"][b_idx] <= 0:
+                        survivors.append(lot)
+                        continue
+                    o_b = float(st_info["open"][b_idx])
+                    h_b = float(st_info["high"][b_idx])
+                    l_b = float(st_info["low"][b_idx])
+                    c_b = float(st_info["close"][b_idx])
+                    pc_b = float(st_info["close"][b_idx - 1]) if b_idx > 0 else o_b
+                    lim_b = float(st_info["limit"][b_idx])
+                    is_lim_dn_lock = (pc_b > 0) and ((c_b / pc_b - 1.0) <= -(lim_b - proto.LIMIT_EPS)) and (l_b >= c_b - 1e-6)
+                    exit_px_raw = None
+                    if lot["sl_price"] > 0 and l_b <= lot["sl_price"] and (not is_lim_dn_lock):
+                        exit_px_raw = min(o_b, lot["sl_price"])
+                    elif lot["tp_price"] > 0 and h_b >= lot["tp_price"]:
+                        exit_px_raw = max(o_b, lot["tp_price"])
+                    if exit_px_raw is not None and exit_px_raw > 0:
+                        exec_px = exit_px_raw * (1.0 - lot["slip_1w"])
+                        gross_proc = lot["shares"] * exec_px
+                        net_proc = gross_proc * (1.0 - proto.COMMISSION - stamp_t)
+                        slot_cash[lot["slot"]] += net_proc
+                        traded_notional[t] += gross_proc
+                    else:
+                        survivors.append(lot)
+                active_lots = survivors
+
+            # 4d) 收盘严格逐日盯市估值 (NAV[t] = 全部现金 + 全部持仓按当日真实收盘价估值)
+            mkt_val = 0.0
+            for lot in active_lots:
+                st_info = stock_map.get(lot["code"])
+                if st_info is not None:
+                    b_idx = st_info["loc"].get(d_t)
+                    if b_idx is not None and st_info["close"][b_idx] > 0:
+                        lot["last_close"] = float(st_info["close"][b_idx])
+                mkt_val += lot["shares"] * lot["last_close"]
+            tot_cash = sum(slot_cash)
+            nav_t = max(1e-6, tot_cash + mkt_val)
+            nav[t] = nav_t
+            cash_ratio[t] = tot_cash / nav_t
+
+        return nav, traded_notional, cash_ratio, delisted_hits
+
+    nav_g, turn_g, cash_g, del_g = _run_daily_mtm(gated_mode=True)
+    nav_r, turn_r, cash_r, del_r = _run_daily_mtm(gated_mode=False)
+
+    # 5) 对齐四大真实 ETF/全收益基准
+    real_benches = _load_real_benchmarks_daily(cal_dates)
+
+    # 6) 计算全区间 & 纯样本外 (2024+) 严格日频指标 (无风险利率 rf=2.0%)
+    def _dd_arr(arr: np.ndarray) -> np.ndarray:
+        pk = np.maximum.accumulate(np.maximum(1e-9, arr))
+        return (arr - pk) / pk
+
+    full_g = _daily_perf_summary(nav_g, 0.02, turn_g, cash_g, del_g)
+    full_r = _daily_perf_summary(nav_r, 0.02, turn_r, cash_r, del_r)
+    full_b = _daily_perf_summary(bench_nav_daily, 0.02)
+
+    oos_day_idx = [i for i, d in enumerate(cal_dates) if d > proto.TRAIN_END]
+    oos_stats: dict = {}
+    benchmarks_summary: dict = {}
+    for bk, bv in real_benches.items():
+        b_nav = bv["nav"]
+        b_full = _daily_perf_summary(b_nav, 0.02)
+        b_oos = {}
+        if len(oos_day_idx) >= 2:
+            i0 = max(0, oos_day_idx[0] - 1)
+            b_oos = _daily_perf_summary(b_nav[i0:], 0.02)
+        benchmarks_summary[bk] = {
+            "name": bv["name"],
+            "full": b_full,
+            "oos": b_oos,
         }
 
-    # 切分 2024 之后纯样本外区间的组合绩效
-    oos_idx = [i for i, d in enumerate(dates) if d > proto.TRAIN_END]
-    if oos_idx:
-        i0 = oos_idx[0]
-        base_g = eq_g[i0 - 1] if i0 > 0 else 1.0
-        base_r = eq_r[i0 - 1] if i0 > 0 else 1.0
-        base_b = eq_b[i0 - 1] if i0 > 0 else 1.0
-        oos_eq_g = eq_g[i0:] / base_g
-        oos_eq_r = eq_r[i0:] / base_r
-        oos_eq_b = eq_b[i0:] / base_b
-        oos_g_stat = _perf_summary(ret_gated_list[i0:], oos_eq_g, _dd_series(oos_eq_g))
-        if oos_daily_max_dd_g < float(oos_g_stat.get("max_dd") or 0.0):
-            oos_g_stat["period_end_max_dd"] = oos_g_stat["max_dd"]
-            oos_g_stat["max_dd"] = round(float(oos_daily_max_dd_g), 4)
-            oos_g_stat["calmar"] = round(float(oos_g_stat["cagr"] / abs(oos_daily_max_dd_g)), 2) if abs(oos_daily_max_dd_g) > 1e-4 else 0.0
-        oos_stats = {
-            "gated": oos_g_stat,
-            "raw": _perf_summary(ret_raw_list[i0:], oos_eq_r, _dd_series(oos_eq_r)),
-            "bench": _perf_summary(ret_bench_list[i0:], oos_eq_b, _dd_series(oos_eq_b)),
-        }
-    else:
-        oos_stats = {}
+    if len(oos_day_idx) >= 2:
+        i0 = max(0, oos_day_idx[0] - 1)
+        oos_g = _daily_perf_summary(nav_g[i0:], 0.02, turn_g[i0:], cash_g[i0:], del_g)
+        oos_r = _daily_perf_summary(nav_r[i0:], 0.02, turn_r[i0:], cash_r[i0:], del_r)
+        oos_b = _daily_perf_summary(bench_nav_daily[i0:], 0.02)
+        for bk, binfo in benchmarks_summary.items():
+            if binfo["oos"]:
+                oos_g[f"excess_cagr_vs_{bk}"] = round(oos_g["cagr"] - binfo["oos"]["cagr"], 4)
+        oos_stats = {"gated": oos_g, "raw": oos_r, "bench": oos_b}
 
+    for bk, binfo in benchmarks_summary.items():
+        full_g[f"excess_cagr_vs_{bk}"] = round(full_g["cagr"] - binfo["full"]["cagr"], 4)
+
+    # 7) 分年度真实日频复利归因（含 4 大真实基准年度对照）
     yearly_rows = []
-    for yr in sorted(yr_buckets.keys()):
-        yb = yr_buckets[yr]
-        g_r = float(np.prod([1.0 + x for x in yb["gated"]]) - 1.0)
-        r_r = float(np.prod([1.0 + x for x in yb["raw"]]) - 1.0)
-        b_r = float(np.prod([1.0 + x for x in yb["bench"]]) - 1.0)
-        yearly_rows.append({
+    years_present = sorted({d[:4] for d in cal_dates})
+    for yr in years_present:
+        y_idx = [i for i, d in enumerate(cal_dates) if d.startswith(yr)]
+        if not y_idx:
+            continue
+        i_end = y_idx[-1]
+        i_prev = y_idx[0] - 1
+        def _yr_ret(arr: np.ndarray) -> float:
+            b0 = float(arr[i_prev]) if i_prev >= 0 else float(arr[y_idx[0]])
+            return float(arr[i_end] / b0 - 1.0) if b0 > 0 else 0.0
+        g_yr = _yr_ret(nav_g)
+        r_yr = _yr_ret(nav_r)
+        b_yr = _yr_ret(bench_nav_daily)
+        row_y = {
             "year": yr,
             "is_oos": yr >= "2024",
-            "gated_ret": round(g_r, 4),
-            "raw_ret": round(r_r, 4),
-            "bench_ret": round(b_r, 4),
-            "excess_ret": round(g_r - b_r, 4),
-        })
+            "gated_ret": round(g_yr, 4),
+            "raw_ret": round(r_yr, 4),
+            "bench_ret": round(b_yr, 4),
+            "excess_ret": round(g_yr - b_yr, 4),
+        }
+        for bk, bv in real_benches.items():
+            row_y[f"{bk}_ret"] = round(_yr_ret(bv["nav"]), 4)
+        yearly_rows.append(row_y)
+
+    # 8) 为前端图表输出按周/调仓节点抽样的轻量净值曲线（直接读取真实日频 NAV 点，绝不平滑）
+    sample_idx = sorted(set(list(range(0, T, 5)) + [T - 1]))
+    dd_g_all = _dd_arr(nav_g)
+    dd_r_all = _dd_arr(nav_r)
+    dd_b_all = _dd_arr(bench_nav_daily)
 
     return {
+        "engine_version": "DAILY_MTM_P0_V5",
+        "slippage_model": "15bps标准/20bps小盘单边 + 2.5bps佣金 + 历史分段印花税 + 退市末日-10%强平",
+        "rf_rate": 0.02,
         "strategy_names": [sp["name"] for sp in top_specs],
-        "dates": dates,
-        "eq_gated": [round(float(x), 4) for x in eq_g],
-        "eq_raw": [round(float(x), 4) for x in eq_r],
-        "eq_bench": [round(float(x), 4) for x in eq_b],
-        "dd_gated": [round(float(x), 4) for x in dd_g],
-        "dd_raw": [round(float(x), 4) for x in dd_r],
-        "dd_bench": [round(float(x), 4) for x in dd_b],
+        "dates": [cal_dates[i] for i in sample_idx],
+        "eq_gated": [round(float(nav_g[i]), 4) for i in sample_idx],
+        "eq_raw": [round(float(nav_r[i]), 4) for i in sample_idx],
+        "eq_bench": [round(float(bench_nav_daily[i]), 4) for i in sample_idx],
+        "dd_gated": [round(float(dd_g_all[i]), 4) for i in sample_idx],
+        "dd_raw": [round(float(dd_r_all[i]), 4) for i in sample_idx],
+        "dd_bench": [round(float(dd_b_all[i]), 4) for i in sample_idx],
+        "benchmarks_eq": {
+            bk: [round(float(bv["nav"][i]), 4) for i in sample_idx]
+            for bk, bv in real_benches.items()
+        },
+        "benchmarks_summary": benchmarks_summary,
         "full_stats": {
-            "gated": _perf_summary(ret_gated_list, eq_g, dd_g),
-            "raw": _perf_summary(ret_raw_list, eq_r, dd_r),
-            "bench": _perf_summary(ret_bench_list, eq_b, dd_b),
+            "gated": full_g,
+            "raw": full_r,
+            "bench": full_b,
         },
         "oos_stats": oos_stats,
         "yearly": yearly_rows,
@@ -2766,6 +3157,7 @@ def build_latest_cockpit(
         "dist_ma20", "dist_ma60", "dist_ma120",
         "high20_prev", "day_intra", "atr14", "atr_pct", "amt20_yuan",
         "pit_ocf_ps", "pit_annual_ocf_ps", "pit_annual_eps", "pit_deduct_eps",
+        "pit_pe_ttm", "pit_total_mv", "pit_circ_mv", "pit_dv_ttm",
     )
     rows = []
     for item in prepared:
@@ -2789,6 +3181,9 @@ def build_latest_cockpit(
             "name": names.get(str(item["code"]), ""),
             "industry": item["industry"] or "未分类",
             "close": close_val,
+            "raw_close": float(item["raw_close"][pos]) if "raw_close" in item else close_val,
+            "is_st": bool(item["is_st"][pos]) if "is_st" in item else False,
+            "days_listed": int(item["days_listed"][pos]) if "days_listed" in item else 500,
         }
         for f in item_feat_cols:
             rec[f] = float(ext[f][pos])

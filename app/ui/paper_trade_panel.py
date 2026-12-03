@@ -1031,6 +1031,29 @@ def _start_auto_poll_if_needed():
     _POLL_THREAD = threading.Thread(target=loop, daemon=True)
     _POLL_THREAD.start()
 
+    # 独立轻量 Tushare 自动同步守护线程（启动3秒自动补缺 + 每日15:40自动盘后结算，与自动买卖开关解耦，且不阻塞4.8秒盘口撮合）
+    def _tushare_sync_loop():
+        time.sleep(2.5)
+        while True:
+            try:
+                sync_msgs = ap.check_and_run_inapp_tushare_sync()
+                if sync_msgs:
+                    snap = _collect_ui_payload()
+
+                    def _notify_sync(msgs=sync_msgs, s=snap):
+                        if dpg.does_item_exist("pt_status_bar"):
+                            dpg.set_value("pt_status_bar", "  |  ".join(msgs))
+                        refresh_ui(payload=s)
+                        if _ON_TRADE_CHANGED:
+                            _ON_TRADE_CHANGED(None)
+
+                    _dispatch_ui(_notify_sync)
+            except Exception:
+                pass
+            time.sleep(60.0)
+
+    threading.Thread(target=_tushare_sync_loop, daemon=True).start()
+
 
 def trigger_poll_and_refresh(manual: bool = False):
     """后台立即执行一次盘口刷新与挂单撮合，并在后台预组装数据后无阻塞刷新面板。"""

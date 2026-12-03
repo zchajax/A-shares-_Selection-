@@ -360,7 +360,7 @@ TOOLS_SCHEMA = [
             "properties": {
                 "sync_risk_calendar": {
                     "type": "boolean",
-                    "description": "是否立即从东财同步最新大股东增减持、股份回购、业绩预告与解禁排雷日历，默认 false",
+                    "description": "是否立即通过 Tushare Pro 官方接口同步最新限售解禁/业绩预告/股东增减持/股份回购日历，默认 false",
                     "default": False,
                 },
                 "sync_capital_flow": {
@@ -372,6 +372,16 @@ TOOLS_SCHEMA = [
                     "type": "array",
                     "description": "可选：需要立即增量更新日线K线的6位代码列表",
                     "items": {"type": "string"},
+                },
+                "sync_tushare_daily": {
+                    "type": "boolean",
+                    "description": "是否调用 Tushare Pro 5000积分执行每日盘后增量同步(含不复权日线/官方复权因子/除权持仓校准/daily_basic/8大指数/核心ETF及V5.0持仓体检)，默认 false",
+                    "default": False,
+                },
+                "refresh_meta": {
+                    "type": "boolean",
+                    "description": "配合 sync_tushare_daily 使用：是否同步刷新 stock_lifecycle 退市股列表与最新 ST 更名记录，默认 false",
+                    "default": False,
                 },
             },
         },
@@ -451,15 +461,21 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "quant_autopilot_control",
-        "description": "控制【零Token浪费·全天AI自动波段值守系统 (Autopilot)】：支持开盘前一键开启全天托管(start)、暂停托管(stop)、查看今日5阶段值守状态与日志(status)、或不受当前时间限制立即演练/执行一遍全天5阶段流程(run_full_cycle_now：09:28早盘清弱 -> 盘中保本锁利 -> 14:40尾盘AI残酷证伪建仓 -> 14:54闲置现金泊入511110债券ETF -> 15:02收盘日报)。",
+        "description": "控制【0-Token 全天自动值守系统 (Autopilot · 默认 V5_CORE 机构级月度阶梯换仓 + Tushare Pro 5000积分)】：09:30 早盘Tushare增量补齐与V5硬排雷巡检 -> 盘中五档实时估值守护 -> 14:40 V5月度阶梯换仓/静默守仓 -> 14:54 闲置现金泊入511360债券现金垫 -> 15:02 收盘复盘日报 -> 15:40 盘后Tushare官方全市场日线/估值/除权同步。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["start", "stop", "status", "run_full_cycle_now"],
-                    "description": "执行动作：'start'(开启全天值守) / 'stop'(暂停值守) / 'status'(查看进度与日志) / 'run_full_cycle_now'(立即演练全天5阶段完整流程)",
+                    "description": "执行动作：'start'(开启全天值守) / 'stop'(暂停值守) / 'status'(查看进度与日志) / 'run_full_cycle_now'(立即演练全流程)",
                     "default": "status",
+                },
+                "strategy_mode": {
+                    "type": "string",
+                    "enum": ["V5_CORE", "LEGACY_V4"],
+                    "description": "策略引擎：默认 'V5_CORE' (30只行业中性高息现金流月度阶梯换仓)；'LEGACY_V4' 仅用于旧版兼容",
+                    "default": "V5_CORE",
                 },
                 "horizon": {
                     "type": "integer",
@@ -509,6 +525,31 @@ TOOLS_SCHEMA = [
                 "wake_on_stage": {
                     "type": "boolean",
                     "description": "遇到 09:28早盘 / 14:40尾盘选股 / 14:54现金归集 / 15:02收盘 阶段切换时是否立即返回唤醒 Agent，默认 true",
+                    "default": True,
+                },
+            },
+        },
+    },
+    {
+        "name": "quant_v5_rebalance_plan",
+        "description": "【V5.0 机构级行业中性红利现金流低波核心引擎】基于 Tushare Pro 5000积分零幸存者偏差底座(80%行业中性+20%全市场8维固定经济权重)，1.5秒内输出实时目标30强组合，并自动对照当前模拟盘个股持仓给出低换手秩缓冲调仓清单(KEEP保留/SELL_HARD硬止损清退/SELL_BUFFER跌出缓冲区调出/BUY新入)。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["quarterly", "monthly"],
+                    "description": "'quarterly'(季频·缓冲Top160·11年+16.03%/OOS+25.81%) 或 'monthly'(月度阶梯·缓冲Top180·每月最多软换4股·零日期运气)",
+                    "default": "quarterly",
+                },
+                "asof_date": {
+                    "type": "string",
+                    "description": "可选：指定历史或当日截面日期 YYYY-MM-DD（默认最新交易日）",
+                    "default": "",
+                },
+                "include_top30": {
+                    "type": "boolean",
+                    "description": "是否附带返回完整目标30强列表，默认 true",
                     "default": True,
                 },
             },
@@ -843,17 +884,30 @@ def _tool_sync_and_recompute(args: dict) -> dict:
         n_rc = fetcher.update_risk_calendar()
         synced_logs.append(f"已更新大股东增减持/回购/业绩预告/解禁日历: {n_rc} 条")
     if args.get("sync_capital_flow"):
-        n_cf = fetcher.update_capital_flow()
+        n_cf = fetcher.update_capital_flow_batch()
         synced_logs.append(f"已更新全市场主力资金流: {n_cf} 只")
     codes_kl = args.get("codes_kline") or []
     if codes_kl:
         qs = pb.fetch_quotes_batch([str(c).zfill(6) for c in codes_kl], sync_kline=True)
         synced_logs.append(f"已实时增量同步 {len(qs)} 只标的今日最新K线与五档盘口")
+    ts_sync_res = None
+    if args.get("sync_tushare_daily"):
+        scripts_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import sync_tushare_daily_incremental as ts_inc
+        ts_sync_res = ts_inc.run_daily_incremental_sync(
+            refresh_meta=bool(args.get("refresh_meta", False))
+        )
+        synced_logs.append(
+            f"Tushare盘后增量同步完成: 新增{len(ts_sync_res.get('synced_dates') or [])}日 (最新={ts_sync_res.get('new_max_date')}), V5硬止损告警={len(ts_sync_res.get('v5_hard_exit_alerts') or [])}只"
+        )
     return {
         "ok": True,
         "kline_db_summary": cs,
         "cockpit_asof": st.get("asof"),
         "synced_actions": synced_logs,
+        "tushare_daily_sync": ts_sync_res,
     }
 
 
@@ -897,6 +951,7 @@ def _tool_autopilot_control(args: dict) -> dict:
             stock_query=args.get("stock_query"),
             tranche_interval_days=args.get("tranche_interval_days"),
             rollover_days=args.get("rollover_days"),
+            strategy_mode=args.get("strategy_mode"),
         )
     if act == "run_full_cycle_now":
         if any(k in args for k in ("horizon", "max_total_pos_pct", "per_stock_pct", "max_daily_buys", "auto_bond_sweep", "stock_query")):
@@ -972,6 +1027,38 @@ def _tool_watch_and_wait_event(args: dict) -> dict:
     }
 
 
+def _tool_v5_rebalance_plan(args: dict) -> dict:
+    from app.strategy import v5_core
+
+    mode = str(args.get("mode") or "quarterly").strip().lower()
+    cfg = v5_core.DEFAULT_V5_MONTHLY if mode == "monthly" else v5_core.DEFAULT_V5_QUARTERLY
+    asof = str(args.get("asof_date") or "").strip() or None
+    include_top30 = bool(args.get("include_top30", True))
+
+    pos_list = pb.get_positions()
+    held_stocks = [
+        str(p["code"]).zfill(6)
+        for p in pos_list
+        if int(p.get("total_qty") or 0) > 0 and str(p["code"]).zfill(6).startswith(("00", "30", "60", "68"))
+    ]
+    plan = v5_core.compute_v5_rebalance_plan(held_stocks, asof_date=asof, config=cfg)
+    out = {
+        "engine": "V5.0_Hybrid8020_8F",
+        "mode": mode,
+        "asof": plan["asof"],
+        "eligible_count": plan["eligible_count"],
+        "summary": plan["summary"],
+        "keep": plan["keep"],
+        "sell_hard": plan["sell_hard"],
+        "sell_buffer": plan["sell_buffer"],
+        "buy": plan["buy"],
+    }
+    if include_top30:
+        cs = v5_core.score_v5_cross_section(asof_date=asof, config=cfg)
+        out["target_top30"] = cs["target_portfolio"]
+    return out
+
+
 _TOOL_HANDLERS = {
     "quant_market_overview": _tool_market_overview,
     "quant_portfolio_status": _tool_portfolio_status,
@@ -989,6 +1076,7 @@ _TOOL_HANDLERS = {
     "quant_portfolio_attribution_and_cash_sweep": _tool_portfolio_attribution_and_cash_sweep,
     "quant_autopilot_control": _tool_autopilot_control,
     "quant_watch_and_wait_event": _tool_watch_and_wait_event,
+    "quant_v5_rebalance_plan": _tool_v5_rebalance_plan,
 }
 
 

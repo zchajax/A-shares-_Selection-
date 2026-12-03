@@ -27,6 +27,59 @@ import urllib.error
 # 项目根目录(app/ai/client.py 往上三级)
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _CONFIG_PATH = os.path.join(_ROOT, "config.json")
+_ENV_LOCAL_PATH = os.path.join(_ROOT, ".env.local")
+
+
+def _read_env_local() -> dict:
+    """从本地未入库的 .env.local 读取密钥（KEY=VALUE 格式）。"""
+    out = {}
+    try:
+        if os.path.exists(_ENV_LOCAL_PATH):
+            with open(_ENV_LOCAL_PATH, "r", encoding="utf-8") as f:
+                for ln in f:
+                    s = ln.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k:
+                        out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def _write_env_local(key: str, val: str) -> None:
+    """将敏感密钥写入本地 .env.local，避免明文落盘在 config.json。"""
+    cur = _read_env_local()
+    if val:
+        cur[key] = val
+    else:
+        cur.pop(key, None)
+    try:
+        lines = [
+            "# Local secrets for A-Share Probability (DO NOT COMMIT)",
+            *[f"{k}={v}" for k, v in sorted(cur.items())],
+        ]
+        with open(_ENV_LOCAL_PATH, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:
+        print(f"[warn] 保存 .env.local 失败: {e}")
+
+
+def _resolve_api_key(cfg_key: str = "") -> str:
+    """按安全优先级读取 AI API Key：系统环境变量 > 本地 .env.local > config.json 兼容回退。"""
+    for env_name in ("ASHARE_AI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"):
+        v = (os.environ.get(env_name) or "").strip()
+        if v:
+            return v
+    env_local = _read_env_local()
+    for env_name in ("ASHARE_AI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"):
+        v = (env_local.get(env_name) or "").strip()
+        if v:
+            return v
+    return str(cfg_key or "").strip()
 
 # 主流 AI 服务商一键预设 (名称 -> (base_url, 推荐默认模型列表))
 AI_PROVIDER_PRESETS = {
@@ -121,7 +174,7 @@ DEFAULT_FULL_CONFIG = {
 
 
 def load_full_config() -> dict:
-    """读取完整 config.json 并与默认结构合并，确保 ai / datasource / trading 三大配置段齐全。"""
+    """读取完整 config.json 并与默认结构合并，敏感密钥按 环境变量 > .env.local > config.json 优先级注入。"""
     import copy
     out = copy.deepcopy(DEFAULT_FULL_CONFIG)
     try:
@@ -138,18 +191,26 @@ def load_full_config() -> dict:
                         out[k] = v
     except Exception:
         pass
+    out["ai"]["api_key"] = _resolve_api_key(out["ai"].get("api_key", ""))
     return out
 
 
 def save_full_config(new_cfg: dict) -> bool:
-    """将修改后的完整配置持久化保存到 config.json，热更新立即生效。"""
+    """将修改后的完整配置持久化保存到 config.json，并将 api_key 隔离写入未入库的 .env.local。"""
     try:
         cur = load_full_config()
         for sec in ("ai", "datasource", "trading"):
             if isinstance(new_cfg.get(sec), dict):
                 cur[sec].update(new_cfg[sec])
+        # 【P2-3 安全隔离】严禁将明文 api_key 写入 config.json，统一迁移至 .env.local
+        api_key_val = str(cur.get("ai", {}).get("api_key") or "").strip()
+        if api_key_val:
+            _write_env_local("ASHARE_AI_API_KEY", api_key_val)
+        to_write = json.loads(json.dumps(cur))
+        if isinstance(to_write.get("ai"), dict):
+            to_write["ai"]["api_key"] = ""
         with open(_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cur, f, ensure_ascii=False, indent=2)
+            json.dump(to_write, f, ensure_ascii=False, indent=2)
         return True
     except Exception as e:
         print(f"[warn] 保存 config.json 失败: {e}")

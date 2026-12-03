@@ -294,8 +294,18 @@ def update_stock_list(sort_mainstream: bool = True) -> pd.DataFrame:
     if cached is not None and not cached.empty:
         df = _clean_stock_list(cached)
     else:
-        df = _fetch_exchange_list()
-        db.save_stock_list(df)
+        df = pd.DataFrame()
+        try:
+            from . import tushare_source as _ts
+            if _ts.is_tushare_configured():
+                df = _ts.sync_stock_list_ts()
+        except Exception:
+            df = pd.DataFrame()
+        if df is None or df.empty:
+            df = _fetch_exchange_list()
+            db.save_stock_list(df)
+        else:
+            df = _clean_stock_list(df)
 
     if not sort_mainstream:
         return df
@@ -577,16 +587,130 @@ def _fetch_daily_raw(sina_symbol: str, start_date: str, adjust: str) -> pd.DataF
     return df
 
 
+def _is_etf_sym_code(code: str) -> bool:
+    c = str(code).strip().zfill(6)
+    return c.startswith(("51", "52", "56", "58", "159"))
+
+
+def _fetch_sina_hfq_factors(code: str) -> list[tuple[str, float]]:
+    """兜底免费源：拉取新浪 hfq.js 16位高精度等比后复权因子 [(ex_date, factor), ...]。"""
+    sym = _to_sina_symbol(str(code).zfill(6))
+    try:
+        r = _http().get(
+            f"https://finance.sina.com.cn/realstock/company/{sym}/hfq.js",
+            headers={"Referer": "https://finance.sina.com.cn"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            txt = r.text
+            i0, i1 = txt.find("{"), txt.rfind("}")
+            if i0 >= 0 and i1 > i0:
+                import json as _json
+                arr = (_json.loads(txt[i0 : i1 + 1]).get("data") or [])
+                out = []
+                for it in arr:
+                    d_s = str(it.get("d") or "")[:10]
+                    fv = float(it.get("f") or 0.0)
+                    if len(d_s) == 10 and fv > 0:
+                        out.append((d_s, fv))
+                if out:
+                    out.sort(key=lambda x: x[0])
+                    return out
+    except Exception:
+        pass
+    return [("1900-01-01", 1.0)]
+
+
+def _fetch_clean_multiplicative_kline(code: str, start_date: str) -> pd.DataFrame:
+    """
+    【P0-1 永久根治减法前复权毒源】：拉取单只股票严格>0 的等比前复权 + raw_close + adj_factor 双轨日线。
+      - 优先走 Tushare Pro 5000积分 (daily 不复权 + adj_factor 官方等比因子)；
+      - 兜底走 腾讯不复权原始日线(adjust="") + 新浪 hfq.js 16位等比复权因子。
+      - 绝不再写入腾讯减法 qfqday！
+    """
+    code = str(code).zfill(6)
+    if _is_etf_sym_code(code):
+        df_e = _fetch_daily_raw(_to_sina_symbol(code), start_date, "qfq")
+        if df_e is not None and not df_e.empty:
+            df_e = df_e.copy()
+            df_e["raw_close"] = df_e["close"]
+            df_e["adj_factor"] = 1.0
+        return df_e if df_e is not None else pd.DataFrame(columns=_KLINE_COLS)
+
+    # 1) 优先 Tushare Pro 官方不复权 + 官方等比复权因子
+    try:
+        from . import tushare_source as _ts
+        if _ts.is_tushare_configured():
+            tsc = _ts.code_to_ts_code(code)
+            beg = str(start_date).replace("-", "")[:8]
+            end_s = date.today().strftime("%Y%m%d")
+            _, d_items = _ts.ts_query(
+                "daily",
+                {"ts_code": tsc, "start_date": beg, "end_date": end_s},
+                "trade_date,open,high,low,close,vol,amount",
+            )
+            _, f_items = _ts.ts_query(
+                "adj_factor",
+                {"ts_code": tsc, "start_date": beg, "end_date": end_s},
+                "trade_date,adj_factor",
+            )
+            if d_items:
+                fmap = {str(td): float(af) for td, af in f_items if af and float(af) > 0}
+                d_sorted = sorted(d_items, key=lambda x: x[0])
+                last_f = 1.0
+                af_list = []
+                for it in d_sorted:
+                    fv = fmap.get(str(it[0]))
+                    if fv and fv > 0:
+                        last_f = fv
+                    af_list.append(last_f)
+                latest_f = af_list[-1] if af_list else 1.0
+                recs = []
+                for it, af in zip(d_sorted, af_list):
+                    td, op, hi, lo, cl, vol, amt = it
+                    d_iso = _ts.fmt_iso_date(td)
+                    if not d_iso or not cl or float(cl) <= 0:
+                        continue
+                    ratio = af / latest_f
+                    q_op, q_hi, q_lo, q_cl = float(op) * ratio, float(hi) * ratio, float(lo) * ratio, float(cl) * ratio
+                    amt_rmb = float(amt or 0.0) * 1000.0
+                    vol_q = (amt_rmb / q_cl) if (amt_rmb > 0 and q_cl > 0) else float(vol or 0.0) * 100.0
+                    recs.append((d_iso, q_op, q_hi, q_lo, q_cl, vol_q, amt_rmb, float(cl), float(af)))
+                if recs:
+                    return pd.DataFrame(
+                        recs,
+                        columns=["date", "open", "high", "low", "close", "volume", "amount", "raw_close", "adj_factor"],
+                    )
+    except Exception:
+        pass
+
+    # 2) 免费源兜底：腾讯不复权原始日线 + 新浪 hfq.js 16位等比因子
+    df_raw = _fetch_daily_raw(_to_sina_symbol(code), start_date, "")
+    if df_raw is None or df_raw.empty:
+        return pd.DataFrame(columns=_KLINE_COLS)
+    factors = _fetch_sina_hfq_factors(code)
+    import numpy as _np
+    ex_d = _np.asarray([x[0] for x in factors], dtype=object)
+    ex_f = _np.asarray([x[1] for x in factors], dtype=float)
+    d_arr = df_raw["date"].astype(str).to_numpy()
+    idx = _np.searchsorted(ex_d, d_arr, side="right") - 1
+    af_arr = _np.where(idx >= 0, ex_f[_np.clip(idx, 0, len(ex_f) - 1)], 1.0)
+    latest_f = float(af_arr[-1]) if len(af_arr) > 0 and af_arr[-1] > 0 else 1.0
+    ratio = af_arr / latest_f
+    out = df_raw.copy()
+    out["raw_close"] = out["close"].to_numpy(dtype=float)
+    out["adj_factor"] = af_arr
+    for col in ("open", "high", "low", "close"):
+        out[col] = out[col].to_numpy(dtype=float) * ratio
+    out["volume"] = _np.where(out["close"] > 0, out["amount"].to_numpy(dtype=float) / out["close"].to_numpy(dtype=float), out["volume"])
+    return out
+
+
 def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
                  incremental: bool = True, known_last=_UNSET,
                  reload: bool = True, qt_bar: dict = None) -> pd.DataFrame:
     """
-    拉取单只股票日线并存库(腾讯源为主,新浪兜底)。
-    adjust: qfq=前复权(推荐), hfq=后复权, ""=不复权
-    incremental=True 时:
-      - 从本地最新日期(含当日,以支持同日盘中到收盘覆盖更新)开始小窗口增量拉取；
-      - 自动核对重叠日收盘价，若发生除权除息(qfq价格变动>0.4%)则自动重拉全量前复权历史；
-      - 若腾讯 qfqday 尚未结算当日最新 K 线，自动合并 qt_bar 当日快照。
+    拉取单只股票日线并存库(P0-1 严格等比复权 + raw_close + adj_factor 双轨，杜绝腾讯减法 qfq 失真)。
     """
     code = str(code).zfill(6)
     sina_symbol = _to_sina_symbol(code)
@@ -616,7 +740,7 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
             except Exception:
                 old_last_close = None
 
-    df = _fetch_daily_raw(sina_symbol, real_start, adjust)
+    df = _fetch_clean_multiplicative_kline(code, real_start) if adjust == "qfq" else _fetch_daily_raw(sina_symbol, real_start, adjust)
     if df is None or df.empty:
         df = pd.DataFrame(columns=_KLINE_COLS)
     else:
@@ -659,7 +783,7 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
                             full_start = db_min_s
             except Exception:
                 pass
-            full_df = _fetch_daily_raw(sina_symbol, full_start, adjust)
+            full_df = _fetch_clean_multiplicative_kline(code, full_start) if adjust == "qfq" else _fetch_daily_raw(sina_symbol, full_start, adjust)
             if full_df is not None and not full_df.empty:
                 df = full_df.dropna(subset=["close"]).reset_index(drop=True)
                 do_append = False
@@ -704,10 +828,17 @@ def update_kline(code: str, start_date: str = "20230101", adjust: str = "qfq",
 def update_index_kline(index_code: str = "sh000001",
                        start_date: str = "20150601") -> pd.DataFrame:
     """
-    拉取大盘指数日线并存库,用于"大盘趋势过滤"。
-    默认上证综指 sh000001。优先直接抓腾讯 newfqkline(0.5秒完成,含最新交易日),
-    失败再回退新浪 stock_zh_index_daily。
+    拉取大盘指数日线并存库（优先 Tushare Pro 5000积分 index_daily，支持沪深300/中证500/1000/红利低波全收益等全量官方指数；
+    仅在 Tushare 未配置或临时不可用时回退腾讯/新浪）。
     """
+    try:
+        from . import tushare_source as _ts
+        if _ts.is_tushare_configured():
+            ts_df = _ts.sync_index_kline_ts(index_code, start_date=start_date)
+            if ts_df is not None and not ts_df.empty:
+                return ts_df
+    except Exception:
+        pass
     try:
         tx_df = _fetch_tx(index_code, start_date, "")
         if tx_df is not None and not tx_df.empty:
@@ -1291,17 +1422,36 @@ def fetch_etf_metrics(code: str) -> dict:
 def update_etf_kline(code: str, start_date: str = "20210101",
                      incremental: bool = True) -> pd.DataFrame:
     """
-    拉取单只 ETF 日线并存库。
-    优先直接走腾讯 newfqkline(0.3s 极速前复权，无 py_mini_racer 崩溃隐患)，
-    失败时再加锁回退新浪 fund_etf_hist_sina。
+    拉取单只 ETF 日线并存库：
+    优先走 Tushare Pro fund_daily × fund_adj 严格等比含息前复权（含 raw_close + adj_factor，杜绝腾讯减法 qfqday）；
+    仅在 Tushare 未配置或异常时回退新浪 fund_etf_hist_sina。
     """
     code = str(code).zfill(6)
+    try:
+        from . import tushare_source as _ts
+        if _ts.is_tushare_configured():
+            full_s = str(start_date).replace("-", "")[:8]
+            try:
+                with db.get_conn() as _conn_m:
+                    _rm = _conn_m.execute("SELECT MIN(date) FROM daily_kline WHERE code=?", (code,)).fetchone()
+                    if _rm and _rm[0]:
+                        ex_s = str(_rm[0]).replace("-", "")[:8]
+                        if ex_s < full_s:
+                            full_s = ex_s
+            except Exception:
+                pass
+            ts_df = _ts.sync_etf_kline_ts(code, start_date=full_s)
+            if ts_df is not None and not ts_df.empty:
+                return ts_df
+    except Exception:
+        pass
+
     sym = _etf_sina_symbol(code)
     last = db.get_last_date(code) if incremental else None
     real_start = last.replace("-", "")[:8] if last else start_date
 
     try:
-        tx_df = _fetch_tx(sym, real_start, "qfq")
+        tx_df = _fetch_tx(sym, real_start, "")
         if tx_df is not None and not tx_df.empty:
             if last:
                 with _DB_LOCK:
@@ -1961,6 +2111,54 @@ def update_all_kline(codes: list, start_date: str = "20230101",
     if total == 0:
         return 0
 
+    # 【机构级主路径】增量模式且已配置 Tushare Pro 5000积分时：
+    # 优先用 Tushare 官方日线+adj_factor+daily_basic+指数+ETF 一次性补齐所有已收盘交易日（含自动除权缩放与持仓成本校准）！
+    # 若当前处于交易日盘中(09:25~15:35)，再叠加一次腾讯 qt.gtimg.cn 当日实时快照供盘中看盘。
+    if incremental:
+        try:
+            from . import tushare_source as _ts
+            if _ts.is_tushare_configured():
+                _ts_res = _ts.sync_daily_incremental_ts(
+                    progress_cb=(lambda msg: progress_cb(0, total, msg)) if progress_cb else None,
+                )
+                if _ts_res.get("ok"):
+                    now_dt = datetime.now()
+                    today_iso = now_dt.strftime("%Y-%m-%d")
+                    is_open_today = db.is_open_in_trade_cal(today_iso)
+                    hm = now_dt.hour * 100 + now_dt.minute
+                    # 若今日非盘中交易窗口(盘后>=15:35、盘前<09:25或休市日)，Tushare 已将已结算交易日全部同步完毕，直接返回！
+                    if (is_open_today is False) or hm < 925 or hm >= 1535:
+                        if progress_cb:
+                            progress_cb(total, total, f"Tushare已同步至{_ts_res.get('new_max_date')}")
+                        return 0
+                    # 盘中交易时段(09:25~15:34)：仅叠加今日实时快照(防除权跳变护栏)，不走旧历史补洞循环
+                    qt_bars, _ = _fetch_qt_batch_bars(codes)
+                    recent_since = (date.today() - timedelta(days=20)).isoformat()
+                    summary = db.last_bars_summary(recent_since)
+                    live_rows: list[tuple] = []
+                    for code in codes:
+                        qt = qt_bars.get(code)
+                        if not qt or qt.get("suspended") or str(qt.get("date"))[:10] != today_iso:
+                            continue
+                        info = summary.get(code)
+                        prev_c = float(qt.get("prev_close") or 0.0)
+                        if info and info.get("last_date") and str(info["last_date"]) < today_iso:
+                            ref_c = float((info.get("closes") or {}).get(info["last_date"]) or 0.0)
+                            if ref_c > 0 and prev_c > 0 and abs(prev_c - ref_c) / ref_c > 0.004:
+                                continue  # 今日除权股等盘后 Tushare 官方 adj_factor 统一缩放
+                        live_rows.append((
+                            code, qt["date"], qt["open"], qt["high"], qt["low"],
+                            qt["close"], qt["volume"], qt["amount"],
+                        ))
+                    if live_rows:
+                        with _DB_LOCK:
+                            db.upsert_kline_rows(live_rows)
+                    if progress_cb:
+                        progress_cb(total, total, f"Tushare基准+盘中快照({len(live_rows)}只)")
+                    return 0
+        except Exception as _ts_err:
+            print(f"[warn] update_all_kline Tushare主路径异常，回退传统通道: {_ts_err}")
+
     # 1. 批量拉取全市场当日 K 线快照 + 实时 PE/PB/总市值 (约 1.5~2s)
     qt_bars, funda_rows = _fetch_qt_batch_bars(codes)
     if funda_rows:
@@ -2063,7 +2261,7 @@ def update_all_kline(codes: list, start_date: str = "20230101",
 
         try:
             if last_d and (today_dt - _as_date(last_d)).days <= 90:
-                df = _fetch_daily_raw(sina_symbol, last_d.replace("-", "")[:8], "qfq")
+                df = _fetch_clean_multiplicative_kline(code, last_d.replace("-", "")[:8])
                 # 核对重叠日 last_d 收盘价，检测期间是否发生除权除息
                 if df is not None and not df.empty and last_d in closes:
                     m_row = df[df["date"] == last_d]
@@ -2071,11 +2269,11 @@ def update_all_kline(codes: list, start_date: str = "20230101",
                         tx_c = float(m_row["close"].iloc[-1])
                         db_c = float(closes[last_d])
                         if db_c > 0 and abs(tx_c - db_c) / db_c > 0.004:
-                            # 发生除权除息，重拉全量前复权数据以消除断层
-                            df = _fetch_daily_raw(sina_symbol, start_date, "qfq")
+                            # 发生除权除息，重拉全量等比前复权数据以消除断层
+                            df = _fetch_clean_multiplicative_kline(code, start_date)
                             full_replace = True
             else:
-                df = _fetch_daily_raw(sina_symbol, start_date, "qfq")
+                df = _fetch_clean_multiplicative_kline(code, start_date)
                 full_replace = True
 
             if df is None or df.empty:
@@ -2091,8 +2289,8 @@ def update_all_kline(codes: list, start_date: str = "20230101",
                     last_bar_c = float(df["close"].iloc[-1])
                     if qt["date"] > last_bar_d and last_bar_c > 0 and qt.get("prev_close", 0) > 0:
                         if abs(qt["prev_close"] - last_bar_c) / last_bar_c > 0.004 and not full_replace:
-                            # 今日发生除权除息
-                            df = _fetch_daily_raw(sina_symbol, start_date, "qfq")
+                            # 今日发生除权除息，重拉全量等比前复权
+                            df = _fetch_clean_multiplicative_kline(code, start_date)
                             full_replace = True
                             can_merge_qt = False
                 if can_merge_qt:
@@ -2362,10 +2560,27 @@ def _fetch_one_quarter_cpd(q_date: str) -> tuple[list[tuple], list[tuple]]:
 
 def update_pit_financials_and_subsectors(only_missing: bool = True, progress_cb=None) -> int:
     """
-    同步 2015Q4 ~ 2026Q3 共 44 个季度的历史季报序列 (pit_financials, 含经营现金流与扣非EPS) 与东财二级细分题材板块 (subsector_map)。
-    only_missing=True 时：已入库且行数与现金流字段完备的旧季度自动跳过，仅更新缺失或最近 2 个季度。
+    同步历史季报序列 (pit_financials，含严格最早公告日 PIT + 完整 TTM 指标 roe_ttm/eps_ttm/deduct_eps_ttm/ocf_ps_ttm/debt_ratio)。
+    优先走 Tushare Pro 5000积分 fina_indicator_vip（覆盖全市场含退市股，绝不破坏 TTM 字段！）；
+    仅在未配置 Tushare 时回退东方财富季度接口。
     """
     db.init_db()
+    try:
+        from . import tushare_source as _ts
+        if _ts.is_tushare_configured():
+            wrote_ts = _ts.sync_pit_financials_ts(
+                only_missing=only_missing,
+                recent_quarters=4,
+                progress_cb=progress_cb,
+            )
+            try:
+                refresh_derived_stock_features(progress_cb=progress_cb)
+            except Exception:
+                pass
+            return wrote_ts
+    except Exception as _e_ts_pit:
+        print(f"[warn] Tushare fina_indicator_vip 同步异常，回退旧通道: {_e_ts_pit}")
+
     existing_q = {}
     existing_ocf_q = {}
     with db.get_conn() as conn:
@@ -2412,9 +2627,20 @@ def update_pit_financials_and_subsectors(only_missing: bool = True, progress_cb=
 
 def update_risk_calendar(progress_cb=None) -> int:
     """
-    拉取未来 60 天【限售股解禁明细】与最新一期【业绩预告(预亏/首亏/业绩暴跌 vs 预增/略增)】，
-    写入 risk_calendar 表供一票否决排雷卫士与催化打分使用。
+    拉取未来 60 天【限售股解禁明细】、最新一期【业绩预告】、近 120 天【大股东增减持】与近 150 天【股份回购】，
+    写入 risk_calendar 表供排雷卫士与催化打分使用。
+    优先走 Tushare Pro 5000积分官方接口 (share_float / forecast_vip / stk_holdertrade / repurchase)；
+    未配置或拉取失败时回退东财/akshare。
     """
+    try:
+        from . import tushare_source as _ts
+        if _ts.is_tushare_configured():
+            n_ts = _ts.sync_risk_calendar_ts(progress_cb=progress_cb)
+            if n_ts > 0:
+                return n_ts
+    except Exception as _e_rc:
+        print(f"[warn] Tushare 排雷日历同步异常，回退东财通道: {_e_rc}")
+
     if ak is None:
         return 0
     rows: list[tuple] = []
@@ -2681,51 +2907,71 @@ def refresh_derived_stock_features(progress_cb=None) -> int:
     if progress_cb:
         progress_cb("正在同步全市场资产负债率与计算 18 项深度选股因子...")
 
-    # 1) 从东财 RPT_DMSK_FN_BALANCE 批量补齐最新资产负债率 (DEBT_ASSET_RATIO)
+    # 1) 优先直接从 Tushare 官方 pit_financials 表提取全市场最新资产负债率 (debt_ratio)，零额外爬虫；
+    # 若本地缺失则回退东财 RPT_DMSK_FN_BALANCE。
     debt_map: dict[str, float] = {}
-    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
-    for q_dt in ("2026-09-30", "2026-06-30"):
-        try:
-            params = {
-                "reportName": "RPT_DMSK_FN_BALANCE",
-                "columns": "SECURITY_CODE,REPORT_DATE,DEBT_ASSET_RATIO",
-                "filter": f"(REPORT_DATE='{q_dt}')",
-                "pageNumber": "1",
-                "pageSize": "500",
-                "source": "WEB",
-                "client": "WEB",
-            }
-            r0 = _http().get(url, params=params, timeout=8).json()
-            res0 = r0.get("result") or {}
-            data0 = res0.get("data") or []
-            if not data0:
-                continue
-            pages = min(int(res0.get("pages") or 1), 12)
-            items = list(data0)
+    try:
+        with db.get_conn() as _conn_d:
+            for c_d, dr_v in _conn_d.execute(
+                """
+                SELECT p.code, p.debt_ratio
+                FROM pit_financials p
+                INNER JOIN (
+                    SELECT code, MAX(report_date) AS mrd
+                    FROM pit_financials
+                    WHERE debt_ratio IS NOT NULL
+                    GROUP BY code
+                ) m ON p.code = m.code AND p.report_date = m.mrd
+                WHERE p.debt_ratio IS NOT NULL
+                """
+            ).fetchall():
+                debt_map[str(c_d).zfill(6)] = round(float(dr_v), 2)
+    except Exception:
+        pass
+    if len(debt_map) < 3500:
+        url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        for q_dt in ("2026-09-30", "2026-06-30"):
+            try:
+                params = {
+                    "reportName": "RPT_DMSK_FN_BALANCE",
+                    "columns": "SECURITY_CODE,REPORT_DATE,DEBT_ASSET_RATIO",
+                    "filter": f"(REPORT_DATE='{q_dt}')",
+                    "pageNumber": "1",
+                    "pageSize": "500",
+                    "source": "WEB",
+                    "client": "WEB",
+                }
+                r0 = _http().get(url, params=params, timeout=8).json()
+                res0 = r0.get("result") or {}
+                data0 = res0.get("data") or []
+                if not data0:
+                    continue
+                pages = min(int(res0.get("pages") or 1), 12)
+                items = list(data0)
 
-            def _pull_b(p):
-                try:
-                    rj = _http().get(url, params=dict(params, pageNumber=str(p)), timeout=8).json()
-                    return (rj.get("result") or {}).get("data") or []
-                except Exception:
-                    return []
-
-            if pages > 1:
-                with ThreadPoolExecutor(max_workers=8) as pool:
-                    for part in pool.map(_pull_b, range(2, pages + 1)):
-                        items.extend(part)
-            for it in items:
-                c = str(it.get("SECURITY_CODE") or "").zfill(6)
-                dar = it.get("DEBT_ASSET_RATIO")
-                if c not in debt_map and dar is not None:
+                def _pull_b(p):
                     try:
-                        debt_map[c] = round(float(dar), 2)
+                        rj = _http().get(url, params=dict(params, pageNumber=str(p)), timeout=8).json()
+                        return (rj.get("result") or {}).get("data") or []
                     except Exception:
-                        pass
-            if len(debt_map) >= 4000:
-                break
-        except Exception:
-            pass
+                        return []
+
+                if pages > 1:
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        for part in pool.map(_pull_b, range(2, pages + 1)):
+                            items.extend(part)
+                for it in items:
+                    c = str(it.get("SECURITY_CODE") or "").zfill(6)
+                    dar = it.get("DEBT_ASSET_RATIO")
+                    if c not in debt_map and dar is not None:
+                        try:
+                            debt_map[c] = round(float(dar), 2)
+                        except Exception:
+                            pass
+                if len(debt_map) >= 4000:
+                    break
+            except Exception:
+                pass
 
     with db.get_conn() as conn:
         existing_fcols = {r[1] for r in conn.execute("PRAGMA table_info(fundamental)").fetchall()}

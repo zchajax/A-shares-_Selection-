@@ -80,24 +80,48 @@ def init_db():
                 "WHERE code IS NOT NULL"
             )
             cur.execute("DROP TABLE stock_list_legacy")
-        # 日线行情(前复权)
+        # 日线行情(P0-1 双轨：严格>0等比前复权 OHLC + 原始不复权 raw_close + 新浪16位等比后复权因子 adj_factor)
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS daily_kline (
-                code   TEXT,
-                date   TEXT,
-                open   REAL,
-                high   REAL,
-                low    REAL,
-                close  REAL,
-                volume REAL,
-                amount REAL,
+                code       TEXT,
+                date       TEXT,
+                open       REAL,
+                high       REAL,
+                low        REAL,
+                close      REAL,
+                volume     REAL,
+                amount     REAL,
+                raw_close  REAL,
+                adj_factor REAL,
                 PRIMARY KEY (code, date)
             )
             """
         )
+        _dk_cols = [r[1] for r in cur.execute("PRAGMA table_info(daily_kline)").fetchall()]
+        if "raw_close" not in _dk_cols:
+            cur.execute("ALTER TABLE daily_kline ADD COLUMN raw_close REAL")
+        if "adj_factor" not in _dk_cols:
+            cur.execute("ALTER TABLE daily_kline ADD COLUMN adj_factor REAL")
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_kline_code ON daily_kline(code)"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_daily_kline_date ON daily_kline(date)"
+        )
+        # 【P0-1】除权除息等比复权因子明细表（新浪 hfq.js 16位高精度等比后复权因子）
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS adj_factors (
+                code    TEXT NOT NULL,
+                ex_date TEXT NOT NULL,
+                factor  REAL NOT NULL,
+                PRIMARY KEY (code, ex_date)
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_adj_factors_code ON adj_factors(code)"
         )
         # 大盘指数日线(如上证000001/沪深300),用于"大盘趋势过滤"
         cur.execute(
@@ -309,11 +333,84 @@ def init_db():
             """
         )
         _pit_cols = [r[1] for r in cur.execute("PRAGMA table_info(pit_financials)").fetchall()]
-        for _pc, _pt in (("ocf_ps", "REAL"), ("deduct_eps", "REAL")):
+        for _pc, _pt in (
+            ("ocf_ps", "REAL"),
+            ("deduct_eps", "REAL"),
+            ("q_roe", "REAL"),
+            ("roe_dt", "REAL"),
+            ("roe_ttm", "REAL"),
+            ("eps_ttm", "REAL"),
+            ("deduct_eps_ttm", "REAL"),
+            ("ocf_ps_ttm", "REAL"),
+            ("debt_ratio", "REAL"),
+        ):
             if _pc not in _pit_cols:
                 cur.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} {_pt}")
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_pit_code_notice ON pit_financials(code, notice_date)"
+        )
+        # 【P0-1/P0-2/P0-5 Tushare Pro 机构级底座表】
+        # A) 官方交易所交易日历 (SSE)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trade_cal (
+                cal_date TEXT PRIMARY KEY,
+                is_open  INTEGER NOT NULL
+            )
+            """
+        )
+        # B) 全市场上市 + 退市股票生命周期（消除幸存者偏差）
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stock_lifecycle (
+                code        TEXT PRIMARY KEY,
+                ts_code     TEXT,
+                name        TEXT,
+                industry    TEXT,
+                list_status TEXT,
+                list_date   TEXT,
+                delist_date TEXT
+            )
+            """
+        )
+        # C) 历史更名与 ST / *ST / 退市整理区间表（严格 Point-in-Time 过滤历史 ST）
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS st_history (
+                code          TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                start_date    TEXT NOT NULL,
+                end_date      TEXT NOT NULL,
+                change_reason TEXT,
+                is_st         INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (code, start_date, name)
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_st_history_code ON st_history(code, is_st, start_date)"
+        )
+        # D) 每日官方估值与市值表 (Tushare daily_basic: 真实不复权口径 PB / PE_TTM / 总市值 / 流通市值 / 换手率 / 股息率)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_basic_pit (
+                code          TEXT NOT NULL,
+                date          TEXT NOT NULL,
+                pe_ttm        REAL,
+                pb            REAL,
+                dv_ttm        REAL,
+                turnover_rate REAL,
+                total_mv      REAL,
+                circ_mv       REAL,
+                PRIMARY KEY (code, date)
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_daily_basic_code ON daily_basic_pit(code)"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_daily_basic_pit_date ON daily_basic_pit(date)"
         )
         # 1b) 值守AI情报去重账本 (防止同一条公告或同一只持仓异动在盘中重复烧Token)
         cur.execute(
@@ -397,6 +494,22 @@ def init_db():
                 ret_60d       REAL,
                 ret_250d      REAL,
                 updated_at    TEXT
+            )
+            """
+        )
+        # 6b) 模拟盘持仓分红派息与送转股自动结算台账 (幂等防重复派发)
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_corporate_actions (
+                code            TEXT NOT NULL,
+                ex_date         TEXT NOT NULL,
+                cash_div_per_sh REAL DEFAULT 0.0,
+                stk_div_per_sh  REAL DEFAULT 0.0,
+                old_qty         INTEGER DEFAULT 0,
+                new_qty         INTEGER DEFAULT 0,
+                cash_credited   REAL DEFAULT 0.0,
+                settled_at      TEXT,
+                PRIMARY KEY (code, ex_date)
             )
             """
         )
@@ -849,25 +962,118 @@ def codes_without_industry(codes: list = None) -> list:
             return list(codes or [])
 
 
+def save_adj_factors(code: str, pairs: list[tuple[str, float]]):
+    """保存单只股票的等比后复权因子事件表 (ex_date, factor)。"""
+    code = str(code).zfill(6)
+    if not pairs:
+        pairs = [("1900-01-01", 1.0)]
+    with get_conn() as conn:
+        conn.execute("DELETE FROM adj_factors WHERE code = ?", (code,))
+        conn.executemany(
+            "INSERT OR REPLACE INTO adj_factors (code, ex_date, factor) VALUES (?,?,?)",
+            [(code, str(d)[:10], float(f)) for d, f in pairs if float(f or 0.0) > 0],
+        )
+
+
+def load_adj_factors(code: str) -> list[tuple[str, float]]:
+    """读取单只股票的等比后复权因子事件表，按 ex_date 升序返回 [(ex_date, factor), ...]。"""
+    code = str(code).zfill(6)
+    with get_conn() as conn:
+        try:
+            rows = conn.execute(
+                "SELECT ex_date, factor FROM adj_factors WHERE code = ? ORDER BY ex_date ASC",
+                (code,),
+            ).fetchall()
+            return [(str(d), float(f)) for d, f in rows if float(f or 0.0) > 0]
+        except Exception:
+            return []
+
+
+def load_latest_adj_factor_map() -> dict[str, float]:
+    """
+    一次查询全市场每只股票与场内 ETF 最新的等比复权因子 {code: latest_factor}。
+    优先读 adj_factors 紧凑事件表；对未入 adj_factors 的 ETF/标的自动回退 daily_kline 最新有效 adj_factor，
+    彻底杜绝盘中快照把 ETF 的 adj_factor 误写回 1.0！
+    """
+    out: dict[str, float] = {}
+    with get_conn() as conn:
+        try:
+            rows = conn.execute(
+                """
+                SELECT a.code, a.factor
+                FROM adj_factors a
+                JOIN (SELECT code, MAX(ex_date) AS mx FROM adj_factors GROUP BY code) m
+                  ON a.code = m.code AND a.ex_date = m.mx
+                """
+            ).fetchall()
+            for c, f in rows:
+                if f and float(f) > 0:
+                    out[str(c)] = float(f)
+            # 补充 ETF 等未出现在 adj_factors 的标的（按 date < 今日优先，防被盘中异常1.0污染）
+            etf_rows = conn.execute(
+                """
+                SELECT k.code, k.adj_factor
+                FROM daily_kline k
+                JOIN (
+                    SELECT code, MAX(date) AS md
+                    FROM daily_kline
+                    WHERE (code LIKE '5%' OR code LIKE '15%' OR code LIKE '16%')
+                      AND adj_factor IS NOT NULL AND adj_factor > 0
+                    GROUP BY code
+                ) m ON k.code = m.code AND k.date = m.md
+                """
+            ).fetchall()
+            for c, f in etf_rows:
+                cs = str(c)
+                if cs not in out and f and float(f) > 0:
+                    out[cs] = float(f)
+        except Exception:
+            pass
+    return out
+
+
 def save_kline(code: str, df: pd.DataFrame):
-    """保存单只股票的日线数据。df 列: date,open,high,low,close,volume,amount"""
+    """保存单只股票的日线数据。支持 7 列及含 raw_close/adj_factor 的 9 列 DataFrame。"""
     if df is None or df.empty:
         return
     df = df.copy()
     df["code"] = code
-    cols = ["code", "date", "open", "high", "low", "close", "volume", "amount"]
+    if "raw_close" not in df.columns:
+        df["raw_close"] = df["close"]
+    if "adj_factor" not in df.columns:
+        df["adj_factor"] = 1.0
+    cols = ["code", "date", "open", "high", "low", "close", "volume", "amount", "raw_close", "adj_factor"]
     df = df[cols]
     with get_conn() as conn:
         # 先删除该股票旧数据再插入,保证幂等
         conn.execute("DELETE FROM daily_kline WHERE code = ?", (code,))
-        df.to_sql("daily_kline", conn, if_exists="append", index=False)
+        rows = [tuple(r) for r in df.itertuples(index=False)]
+        conn.executemany(
+            "INSERT OR REPLACE INTO daily_kline "
+            "(code,date,open,high,low,close,volume,amount,raw_close,adj_factor) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
 
 
 def load_kline(code: str) -> pd.DataFrame:
-    """读取单只股票的日线数据,按日期升序。"""
+    """读取单只股票的日线数据(等比前复权),按日期升序。"""
     with get_conn() as conn:
         return pd.read_sql(
             "SELECT date,open,high,low,close,volume,amount "
+            "FROM daily_kline WHERE code = ? ORDER BY date ASC",
+            conn,
+            params=(code,),
+        )
+
+
+def load_kline_full(code: str) -> pd.DataFrame:
+    """读取单只股票的双轨日线数据(含 raw_close 不复权收盘价与 adj_factor 等比复权因子)。"""
+    with get_conn() as conn:
+        return pd.read_sql(
+            "SELECT date,open,high,low,close,volume,amount,"
+            "COALESCE(raw_close, close) AS raw_close,"
+            "COALESCE(adj_factor, 1.0) AS adj_factor "
             "FROM daily_kline WHERE code = ? ORDER BY date ASC",
             conn,
             params=(code,),
@@ -928,17 +1134,30 @@ def last_bars_summary(recent_since: str) -> dict:
 
 def upsert_kline_rows(rows: list[tuple]):
     """
-    批量增量合并日线行: rows 元素为 (code, date, open, high, low, close, volume, amount)。
+    批量增量合并日线行: 支持 8 元组 (code..amount) 或 10 元组 (code..amount, raw_close, adj_factor)。
     使用 INSERT OR REPLACE，既能追加新交易日，也能在盘中/收盘再次更新时刷新当日最新K线。
+    若调用方传 8 元组（最新交易日现价快照），自动填充 raw_close=close 且沿用该股最新 adj_factor。
     """
     if not rows:
         return
+    need_fmap = any(len(r) == 8 for r in rows)
+    fmap = load_latest_adj_factor_map() if need_fmap else {}
+    norm_rows = []
+    for r in rows:
+        if len(r) >= 10:
+            norm_rows.append(tuple(r[:10]))
+        else:
+            c_str = str(r[0])
+            norm_rows.append((
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7],
+                float(r[5]), float(fmap.get(c_str, 1.0)),
+            ))
     with get_conn() as conn:
         conn.executemany(
             "INSERT OR REPLACE INTO daily_kline "
-            "(code,date,open,high,low,close,volume,amount) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            rows,
+            "(code,date,open,high,low,close,volume,amount,raw_close,adj_factor) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            norm_rows,
         )
 
 
@@ -960,14 +1179,19 @@ def append_kline(code: str, df: pd.DataFrame):
         return
     df = df.copy()
     df["code"] = code
-    cols = ["code", "date", "open", "high", "low", "close", "volume", "amount"]
+    if "raw_close" not in df.columns:
+        df["raw_close"] = df["close"]
+    if "adj_factor" not in df.columns:
+        f_list = load_adj_factors(code)
+        df["adj_factor"] = float(f_list[-1][1]) if f_list else 1.0
+    cols = ["code", "date", "open", "high", "low", "close", "volume", "amount", "raw_close", "adj_factor"]
     df = df[cols]
     with get_conn() as conn:
         rows = [tuple(r) for r in df.itertuples(index=False)]
         conn.executemany(
             "INSERT OR REPLACE INTO daily_kline "
-            "(code,date,open,high,low,close,volume,amount) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "(code,date,open,high,low,close,volume,amount,raw_close,adj_factor) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -1548,16 +1772,92 @@ def save_pit_financials(rows: list[tuple]):
         )
 
 
+_TRADE_CAL_CACHE: dict[str, int] | None = None
+
+
+def is_open_in_trade_cal(d_str: str) -> bool | None:
+    """查询官方交易所交易日历 trade_cal，返回 True(开市)/False(休市)/None(未覆盖日期)。"""
+    global _TRADE_CAL_CACHE
+    key = str(d_str or "")[:10]
+    if not key:
+        return None
+    if _TRADE_CAL_CACHE is None:
+        try:
+            with get_conn() as conn:
+                rows = conn.execute("SELECT cal_date, is_open FROM trade_cal").fetchall()
+            _TRADE_CAL_CACHE = {str(d)[:10]: int(op) for d, op in rows}
+        except Exception:
+            _TRADE_CAL_CACHE = {}
+    if key in _TRADE_CAL_CACHE:
+        return bool(_TRADE_CAL_CACHE[key] == 1)
+    return None
+
+
+def load_stock_lifecycle() -> dict[str, dict]:
+    """读取全部上市 + 退市股票生命周期 {code: {name, industry, list_status, list_date, delist_date}}。"""
+    out: dict[str, dict] = {}
+    with get_conn() as conn:
+        try:
+            rows = conn.execute(
+                "SELECT code, ts_code, name, industry, list_status, list_date, delist_date FROM stock_lifecycle"
+            ).fetchall()
+            for code, tsc, nm, ind, st, ld, dd in rows:
+                out[str(code).zfill(6)] = {
+                    "ts_code": str(tsc or ""),
+                    "name": str(nm or ""),
+                    "industry": str(ind or ""),
+                    "list_status": str(st or "L"),
+                    "list_date": str(ld or ""),
+                    "delist_date": str(dd or ""),
+                }
+        except Exception:
+            pass
+    return out
+
+
+def load_st_history() -> dict[str, list[tuple[str, str]]]:
+    """读取全市场历史 ST / *ST / 退市整理区间 {code: [(start_date, end_date), ...]}。"""
+    out: dict[str, list[tuple[str, str]]] = {}
+    with get_conn() as conn:
+        try:
+            rows = conn.execute(
+                "SELECT code, start_date, end_date FROM st_history WHERE is_st = 1 ORDER BY code ASC, start_date ASC"
+            ).fetchall()
+            for code, sd, ed in rows:
+                out.setdefault(str(code).zfill(6), []).append((str(sd)[:10], str(ed or "9999-12-31")[:10]))
+        except Exception:
+            pass
+    return out
+
+
+def load_daily_basic_pit() -> pd.DataFrame:
+    """读取全市场每日官方估值与市值序列 (Tushare daily_basic_pit)。"""
+    cols = ["code", "date", "pe_ttm", "pb", "dv_ttm", "turnover_rate", "total_mv", "circ_mv"]
+    with get_conn() as conn:
+        try:
+            return pd.read_sql(
+                "SELECT code, date, pe_ttm, pb, dv_ttm, turnover_rate, total_mv, circ_mv "
+                "FROM daily_basic_pit ORDER BY code ASC, date ASC",
+                conn,
+            )
+        except Exception:
+            return pd.DataFrame(columns=cols)
+
+
 def load_pit_financials() -> pd.DataFrame:
-    """读取全部历史季报序列，按 code, notice_date, report_date 升序排列。"""
+    """读取全部历史季报序列（含严格 TTM 指标），按 code, notice_date, report_date 升序排列。"""
     cols = [
         "code", "report_date", "notice_date", "eps", "roe",
         "rev_yoy", "profit_yoy", "bps", "gross_margin", "board_name",
-        "ocf_ps", "deduct_eps",
+        "ocf_ps", "deduct_eps", "q_roe", "roe_dt",
+        "roe_ttm", "eps_ttm", "deduct_eps_ttm", "ocf_ps_ttm", "debt_ratio",
     ]
     with get_conn() as conn:
         existing_pcols = {r[1] for r in conn.execute("PRAGMA table_info(pit_financials)").fetchall()}
-        for _pc in ("ocf_ps", "deduct_eps"):
+        for _pc in (
+            "ocf_ps", "deduct_eps", "q_roe", "roe_dt",
+            "roe_ttm", "eps_ttm", "deduct_eps_ttm", "ocf_ps_ttm", "debt_ratio",
+        ):
             if _pc not in existing_pcols:
                 try:
                     conn.execute(f"ALTER TABLE pit_financials ADD COLUMN {_pc} REAL")
